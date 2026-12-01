@@ -1,4 +1,4 @@
-# Pazuzu beta 1 (build 582)
+# Pazuzu beta 2 (build 584)
 
 Pazuzu sets up your OPNsense firewall, over the firewall's own API.
 

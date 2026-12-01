@@ -742,6 +742,7 @@
           "management",
           "wireguard_admin"
         ],
+        "console_menu_password": true,
         "https_only": true,
         "mfa_required_if_supported": true,
         "valid_certificate_required": true

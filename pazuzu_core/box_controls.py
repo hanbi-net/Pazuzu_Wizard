@@ -19,6 +19,7 @@ OTP = "otp"
 DHCP_ZONES = "dhcp_zones"
 SSH = "ssh"
 CONSOLE = "console"
+CONSOLE_MENU = "console_menu"      # BUILD 583: the console menu asks for a password
 ROOT = "root_password"
 COUNTRY = "country_block"
 CERT = "certificate"
@@ -42,6 +43,7 @@ TITLES = {VPN_ACCESS: "The VPN reaches the firewall and the internet (full tunne
           ROOT: "Root is switched off",
           SSH: "Secure Shell is off, or open only to management and the VPN",
           CONSOLE: "Your own sign-in works at the console",
+          CONSOLE_MENU: "The console menu asks for a password",
           CERT: "The home's name has a certificate that renews itself"}
 NOT_READ = "The app could not read this from the firewall yet; the plugin there has to be up to date and answering"
 
@@ -255,6 +257,19 @@ def console_verdict(services: Mapping[str, Any] | None):
         "on, type the password with the 6-digit code straight after it (no space). Tick it when it works"]
 
 
+def console_menu_verdict(services: Mapping[str, Any] | None):
+    """BUILD 583: with "Password protect the console menu" off, anyone at the box's keyboard or serial port gets the
+    menu with root's powers. Read by the plugin from the configuration; set by Finish getting to Happy."""
+    got = services.get("console_menu") if isinstance(services, Mapping) else None
+    if not isinstance(got, Mapping) or got.get("state") != "ok":
+        return None
+    if got.get("protected"):
+        return ENFORCED, "the console menu asks for a sign-in", []
+    return DRIFTED, "the console menu opens with no password", [
+        "Anyone at the firewall's keyboard or serial port gets the menu, with root's powers. Finish getting to Happy "
+        "switches on System, Settings, Administration, Password protect the console menu"]
+
+
 def redirects_verdict(services: Mapping[str, Any] | None):
     """None when it could not be read. services["dns_guard"]["redirects"] is {"missing": [zones], "plan", "notes"}."""
     from pazuzu_core.nat_audit import ZONE_WORDS
@@ -365,6 +380,9 @@ def rows(services: Mapping[str, Any] | None) -> list[tuple[str, str, str, str, l
     con = console_verdict(services)
     if con is not None:
         out.append((CONSOLE, TITLES[CONSOLE]) + con)
+    cm = console_menu_verdict(services)
+    if cm is not None:
+        out.append((CONSOLE_MENU, TITLES[CONSOLE_MENU]) + cm)
     sh = ssh_verdict(services)
     if sh is not None:
         out.append((SSH, TITLES[SSH]) + sh)

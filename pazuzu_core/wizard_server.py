@@ -1729,6 +1729,12 @@ class Wizard:
                 admin = None
             if admin is not None:
                 out["admin_session"] = admin
+            try:                                             # BUILD 583: the console menu asks for a password
+                cm = source.box.console_menu_status()
+            except Exception:
+                cm = None
+            if cm is not None:
+                out["console_menu"] = cm
             try:                                             # sign-in with a one-time code: the login server in use
                 otp = source.box.otp_server_status() if source.box.can("otp_server") else None
                 if isinstance(otp, dict) and otp.get("state") == "ok":
@@ -5834,7 +5840,7 @@ class Wizard:
         own address there), the stock DHCP server's time option when Kea is not in use, and the admin session timeout."""
         from pazuzu_core import service_reads
         getter = self._api_getter()
-        out = {"kea": [], "dnsmasq_option": False, "session": False, "ids": [], "refresh": [], "dnat": [], "dot": [],
+        out = {"kea": [], "dnsmasq_option": False, "session": False, "console_menu": False, "ids": [], "refresh": [], "dnat": [], "dot": [],
                "dot_enable": [], "dot_off": [], "vpn_rules": [], "vpn_acl": "", "iot_cloud": None, "forwards": [],
                "notes": [], "unread": []}
         if getter is None:
@@ -5930,9 +5936,17 @@ class Wizard:
                 out["session"] = True
         except Exception:
             pass
+        try:                                                 # BUILD 583: the console menu's password
+            box = self._acts.source.box if self._box_up() else None
+            got = box.console_menu_status() if box is not None and hasattr(box, "console_menu_status") else None
+            if box is not None and box.can("console_menu_set") and isinstance(got, dict) and got.get("state") == "ok" \
+                    and not got.get("protected"):
+                out["console_menu"] = True
+        except Exception:
+            pass
         return out
 
-    HAPPY_COVERS = ("the time server handed out by DHCP", "the admin session timeout", "packet inspection's rulesets",
+    HAPPY_COVERS = ("the time server handed out by DHCP", "the admin session timeout", "the console menu's password", "packet inspection's rulesets",
                     "the nightly list refresh", "DNS redirects", "time redirects", "DNS over TLS", "what the VPN may reach",
                     "what smart devices need from the internet")
 
@@ -6332,7 +6346,7 @@ class Wizard:
         the Finish-getting-to-Happy settings, IPv6 off. Happy is the setup's last step; leaving it is the person's choice."""
         lv = self.levels_state()
         todo = self.happy_todo()
-        finish = bool(todo["kea"] or todo["dnsmasq_option"] or todo["session"] or todo["ids"] or todo["refresh"]
+        finish = bool(todo["kea"] or todo["dnsmasq_option"] or todo["session"] or todo["console_menu"] or todo["ids"] or todo["refresh"]
                       or todo["dnat"] or todo["dot"] or todo["dot_enable"] or todo["dot_off"] or todo["vpn_rules"]
                       or todo["vpn_acl"] or todo["iot_cloud"] or todo["forwards"])
         # BUILD 480: on a Hanbi set up from the app, Secure Shell goes off last (it is open from the factory for the prep;
@@ -6353,12 +6367,12 @@ class Wizard:
         address on it), the stock DHCP server's time option when Kea is not used, and the admin session timeout of 15
         minutes (through the plugin). Each is read back. Rules of the person's own are never changed here."""
         todo = self.happy_todo()
-        if not (todo["kea"] or todo["dnsmasq_option"] or todo["session"] or todo["ids"] or todo["refresh"]
+        if not (todo["kea"] or todo["dnsmasq_option"] or todo["session"] or todo["console_menu"] or todo["ids"] or todo["refresh"]
                 or todo["dnat"] or todo["dot"] or todo["dot_enable"] or todo["dot_off"] or todo["vpn_rules"]
                 or todo["vpn_acl"] or todo["iot_cloud"] or todo["forwards"]):
             raise WizardError(self._happy_nothing_words(todo))
         from pazuzu_core.passkey_gate import plan_digest
-        box = self._acts.source.box if todo["session"] else None
+        box = self._acts.source.box if (todo["session"] or todo["console_menu"]) else None
 
         def run(engine, gate):
             lines = ["Finish getting to Happy"]
@@ -6367,6 +6381,8 @@ class Wizard:
                 lines.append("The DHCP server hands out the firewall as the time server")
             if todo["session"]:
                 lines.append("Sign the firewall's admin pages out after 15 idle minutes")
+            if todo["console_menu"]:
+                lines.append("Make the firewall's console menu ask for a password")
             if todo["ids"]:
                 lines.append(f"Switch on and download packet inspection's rulesets ({len(todo['ids'])})")
             if todo["refresh"]:
@@ -6420,6 +6436,13 @@ class Wizard:
                 else:
                     said.append("Admin pages now sign out after 15 idle minutes." if got.get("changed") else
                                 "The session timeout was already 15 minutes.")
+            if todo["console_menu"]:
+                got = box.console_menu_change("set")
+                if not got.get("ok"):
+                    said.append(str(got.get("error") or "The plugin did not set the console menu's password."))
+                else:
+                    said.append("The console menu now asks for a password." if got.get("changed") else
+                                "The console menu already asked for a password.")
             if todo["ids"]:
                 said += self._ids_apply(engine._req)
             if todo["refresh"]:
@@ -10920,7 +10943,7 @@ def plugin_present() -> bool:
         return importlib.util.find_spec("hanbi_box") is not None
     except (ImportError, ValueError):
         return False
-BUILD = 582
+BUILD = 584
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -14346,6 +14369,7 @@ def make_handler(wizard: Wizard, port_getter: Callable[[], int]):
             "/api/unguarded": lambda: wizard.unguarded(),
             "/api/firmware": lambda: wizard.firmware(),
             "/api/needs": lambda: wizard.needs(),                          # BUILD 581: the one "needs you" list
+            "/api/needs/read": lambda: wizard.needs(read_only=True),       # BUILD 584: the same list for a TV or a watch
             "/api/needs/state": lambda: {"job": wizard.status().get("job"), "guard": wizard.status().get("guard"),
                                          "passkey": route_state()["passkey"]},   # BUILD 581: what an act set going
             "/api/internet": lambda: wizard.internet_state(),

@@ -758,6 +758,27 @@ class BoxLink:
             return None
         return got if isinstance(got, dict) and got.get("state") == "ok" else None
 
+    def console_menu_status(self) -> dict | None:
+        """BUILD 583: whether the console menu asks for a password, read from the firewall's configuration by the
+        plugin. None when the plugin cannot say."""
+        if not self.url or not self.can("console_menu"):
+            return None
+        try:
+            got = self._fetch(self.url, self.token, "/console_menu")
+        except Exception:
+            return None
+        return got if isinstance(got, dict) and got.get("state") == "ok" else None
+
+    def console_menu_change(self, action: str) -> dict:
+        """Ask the plugin to make the console menu ask for a password ("set"), or to put it back ("undo", only if the
+        plugin set it). Only the word goes."""
+        if not self.url:
+            raise ValueError("not connected")
+        if action not in ("set", "undo"):
+            raise ValueError("unknown action")
+        got = (self._poster or self._http_post)(self.url, self.token, "/console_menu", {"action": action})
+        return got if isinstance(got, dict) else {"ok": False, "error": "The plugin gave no answer."}
+
     def ipv6_none(self) -> dict:
         """Ask the plugin to set the IPv6 type of the WAN and the LAN to None. Nothing else is sent this way."""
         if not self.url:

@@ -77,7 +77,7 @@ Every picture here shows sample data and carries the Hanbi stamp.
 ## How it works
 
 The wizard runs on a device on your network and talks to the firewall over HTTPS with an API key you make for it.
-It reads first, shows you the plan, and writes only what you approve. Nothing leaves your network unless you press
+It reads first, shows you the plan, and writes only what you approve. Nothing is sent to Hanbi unless you press
 Send on a report. A copy run from this repository has no plugin and no manager, so a few choices do not show.
 
 ## Where to find us

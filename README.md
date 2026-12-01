@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/img/manager-overview.png" alt="The overview: a ring of how many settings are enforced, and the four groups under it" width="820">
+  <img src="docs/img/every-screen.png" alt="Pazuzu on an iPhone, an Android phone, a watch and a TV: the same box, the same words (sample data)" width="100%">
 </p>
 
 **Beta 2 (build 584).** This repository is the open part: the setup wizard. The Pazuzu apps (iPhone, Apple TV and
@@ -62,11 +62,27 @@ configuration first and keep a way back in.
   <img src="docs/img/box-screen.png" alt="A Hanbi box's own screen: services up, blocks, who is knocking (sample data)" width="820">
 </p>
 
+## Every screen you own
+
+| iPhone | Android | Apple TV |
+|:--:|:--:|:--:|
+| <img src="docs/img/phone-overview.png" width="230" alt="iPhone overview"> <img src="docs/img/phone-blocks.png" width="230" alt="iPhone Blocks"> | <img src="docs/img/android-overview.png" width="230" alt="Android overview"> | <img src="docs/img/tv-blocks.png" width="520" alt="Apple TV Blocks"> |
+
+| Watch | iPad | The manager (any browser) |
+|:--:|:--:|:--:|
+| <img src="docs/img/watch-blocks.png" width="200" alt="Watch Blocks"> | <img src="docs/img/tablet-report.png" width="300" alt="iPad report"> | <img src="docs/img/manager-overview.png" width="520" alt="The manager's overview"> |
+
+Every picture here shows sample data and carries the Hanbi stamp.
+
 ## How it works
 
 The wizard runs on a device on your network and talks to the firewall over HTTPS with an API key you make for it.
 It reads first, shows you the plan, and writes only what you approve. Nothing leaves your network unless you press
 Send on a report. A copy run from this repository has no plugin and no manager, so a few choices do not show.
+
+## Where to find us
+
+[hanbi.net](https://hanbi.net) · [r/hanbi_net](https://www.reddit.com/r/hanbi_net/) · [@hanbi@mastodon.social](https://mastodon.social/@hanbi) · [Bluesky](https://bsky.app/profile/hanbi.net) · `#hanbi` on Libera.Chat · feedback@hanbi.net
 
 ## Taking part
 

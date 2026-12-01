@@ -61,7 +61,7 @@ def sntp(server: str, timeout: float = 3.0, port: int = 123) -> dict | None:
     return {"stratum": stratum, "leap": li, "offset": server_time - (sent + got) / 2}
 
 
-def https_works(url: str = "https://example.com", timeout: float = 6.0) -> bool:
+def https_once(url: str = "https://example.com", timeout: float = 6.0) -> bool:
     try:
         ctx = ssl.create_default_context()
         with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"),
@@ -69,6 +69,24 @@ def https_works(url: str = "https://example.com", timeout: float = 6.0) -> bool:
             return 200 <= r.status < 400
     except Exception:
         return False
+
+
+WEB_TRIES, WEB_PAUSE = 3, 2.0
+
+
+def https_works(url: str = "https://example.com", timeout: float = 6.0, tries: int = WEB_TRIES,
+                pause: float = WEB_PAUSE, once=None, sleep=None) -> int:
+    """BUILD 570 (the maintainer's laptop, 18 Nov 2026: a part was undone because one try, made just after the firewall reloaded
+    its rules, missed on Wi-Fi): up to three tries over about 15 seconds. The try that worked (1, 2 or 3), or 0."""
+    import time as _time
+    once = once or https_once
+    sleep = sleep or _time.sleep
+    for n in range(1, max(1, tries) + 1):
+        if once(url, timeout):
+            return n
+        if n < tries:
+            sleep(pause)
+    return 0
 
 
 def ipv6_connects(host: str = "example.com", port: int = 443, timeout: float = 4.0) -> bool:
@@ -138,8 +156,11 @@ def run(firewall: str, *, outside_dns: str = "8.8.8.8", dns=dns_answers,
                          f"{outside_dns} answered, so devices can skip the firewall's DNS.",
                          f"{outside_dns} did not answer, as it should not."))
     if on("web"):
-        row = _row("web", "A web page opens", WORKS, web(),
-                   "A secure web page opened.", "A secure web page did not open.")
+        got = web()
+        row = _row("web", "A web page opens", WORKS, got,
+                   "A secure web page opened." if got is True or got in (1, None) else
+                   "A secure web page opened (on try %d of %d)." % (got, WEB_TRIES),
+                   "A secure web page did not open (%d tries over about 15 seconds)." % WEB_TRIES)
         if lenient and row["status"] != GOOD:
             row.update(status=GOOD, detail="No web page opened. The internet is not needed in test mode.")
         rows.append(row)

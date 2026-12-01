@@ -18,7 +18,11 @@ import secrets
 from pazuzu_core import qr
 
 DEFAULT_PORT = 51820
-KEEPALIVE = 25
+# BUILD 572 (vpn_staying_on.md, options 1 and 2; the maintainer, 20 Nov 2026: "1-3 sounds good"): no keepalive, since the device
+# always starts the connection and a packet every 25 seconds costs it battery; packets of 1280, the size every network
+# carries, so cellular and hotel Wi-Fi that stall on larger ones do not.
+KEEPALIVE = 0
+MTU = 1280
 FULL_TUNNEL = "0.0.0.0/0, ::/0"
 _NAME = re.compile(r"[^A-Za-z0-9._-]")
 _HOST = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
@@ -165,14 +169,16 @@ def dns_line(raw) -> str:
 
 
 def config_text(private, address, server_public, ep, allowed, dns="", preshared=None) -> str:
-    lines = ["[Interface]", f"PrivateKey = {private}", f"Address = {address}"]
+    lines = ["[Interface]", f"PrivateKey = {private}", f"Address = {address}", f"MTU = {MTU}"]
     if dns:
         lines.append(f"DNS = {dns}")
     lines += ["", "[Peer]", f"PublicKey = {server_public}"]
     if preshared:
         lines.append(f"PresharedKey = {preshared}")
-    lines += [f"AllowedIPs = {allowed}", f"Endpoint = {ep}", f"PersistentKeepalive = {KEEPALIVE}", ""]
-    return "\n".join(lines)
+    lines += [f"AllowedIPs = {allowed}", f"Endpoint = {ep}"]
+    if KEEPALIVE:
+        lines.append(f"PersistentKeepalive = {KEEPALIVE}")
+    return "\n".join(lines + [""])
 
 
 def make(*, name, server_public, host, port, address, mode, networks="", dns="", use_preshared=False) -> dict:

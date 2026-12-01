@@ -9,9 +9,11 @@ What it says, in plain words, for each switched-on entry:
   - a forward from the internet to a device in the public-servers network (DMZ): listed, that is what the DMZ is for.
   - a forward from the internet to a device on any other inside network: flagged. It opens that device to the whole
     internet; move it to the DMZ or close the forward.
-And for each isolated network with a port (smart devices, guests, public servers, quarantine) that has no DNS
-redirect: "not yet". The baseline blocks outside DNS there, so a device with its own DNS server is cut off rather
-than sent to the firewall.
+And for each network with a port that has no DNS redirect: "not yet". The baseline blocks outside DNS there, so a
+device with its own DNS server is cut off rather than sent to the firewall. The isolated networks (smart devices,
+guests, public servers, quarantine) have had this since 28 Oct 2026; the home network since BUILD 579 (the maintainer, 30 Nov
+2026: "1-3 go" — a laptop or an access point with its own time or DNS server was silently blocked on the LAN and
+the manager's two checks kept reading as drifted on a live firewall).
 
 The rows are the firewall's own answer to search_rule; their field names differ between releases, so each value is
 looked for under the names seen so far, and an entry that cannot be read plainly is listed as such, never guessed.
@@ -31,6 +33,7 @@ except ImportError:                     # pragma: no cover
 DNS_PORTS = {"53", "853", "domain", "dns"}
 NTP_PORTS = {"123", "ntp"}
 ISOLATED = ("iot", "guest", "dmz", "quarantine")
+REDIRECTED = ("trusted",) + ISOLATED        # BUILD 579: the home network gets the DNS and time redirects too
 ZONE_WORDS = {"iot": "smart devices (IoT)", "guest": "guests", "dmz": "public servers (DMZ)",
               "quarantine": "quarantine", "trusted": "your home network", "management": "management",
               "wan": "the internet side", "kids": "KidsNet"}
@@ -98,9 +101,9 @@ def redirected(rows: list, zones: Mapping[str, Mapping], kind: str = "dns") -> s
 
 
 def missing(rows: list, zones: Mapping[str, Mapping], kind: str = "dns") -> list[str]:
-    """The isolated zones with a port and no redirect of this kind yet, in a fixed order."""
+    """The zones with a port and no redirect of this kind yet (home first, then the isolated ones), in a fixed order."""
     have = redirected(rows, zones, kind)
-    return [z for z in ISOLATED
+    return [z for z in REDIRECTED
             if isinstance(zones.get(z), Mapping) and zones[z].get("state") == "bound" and z not in have]
 
 

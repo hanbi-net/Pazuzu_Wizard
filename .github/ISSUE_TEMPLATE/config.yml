@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security problem
+    url: https://github.com/hanbi-net/Pazuzu_Wizard/blob/main/SECURITY.md
+    about: Write to security@hanbi.net, not a public issue.
+  - name: Results from your own hardware
+    url: https://github.com/hanbi-net/Hanbi_Hardware
+    about: What ran and what did not on a box or a part goes to Hanbi_Hardware.

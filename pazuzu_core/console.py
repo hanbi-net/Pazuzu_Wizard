@@ -505,8 +505,14 @@ class BoxLink:
 
     def post(self, path: str, body: dict) -> Any:
         """Tell the box how a pause request went, its "Sent to Pazuzu" line, which setup step the wizard is on, or
-        the access card (BUILD 438). The only writes the box feed accepts this way."""
-        if not self.url or path not in ("/pause_state", "/sent_line", "/setup_step", "/access_card"):
+        the access card (BUILD 438). The only writes the box feed accepts this way.
+
+        BUILD 571 (the maintainer, 19 Nov 2026: "all", the consistency check): also how an ask from the box's screen went
+        (/ask_state: the manager approved or turned it down, and the box was never told, as this list left it out),
+        and the two Blocks page buttons the Screen tab sends as the box's layout says (/blocks/mute, /ask). Both
+        change nothing on the firewall; an ask is still approved here with the passkey."""
+        if not self.url or path not in ("/pause_state", "/sent_line", "/setup_step", "/access_card", "/ask_state",
+                                        "/blocks/mute", "/ask", "/verdict"):
             raise ValueError("not connected")
         return (self._poster or self._http_post)(self.url, self.token, path, body)
 
@@ -1036,9 +1042,16 @@ class Source:
             self._cache = None
 
     def forget(self) -> None:
-        """Drop the cached read, so the next page load sees a change at once."""
+        """Drop the cached read, so the next page load sees a change at once. `on_forget`, when set (BUILD 580: the box
+        reading itself), is told afterwards: a change was made, read again soon."""
         with self._lock:
             self._cache = None
+        hook = getattr(self, "on_forget", None)
+        if hook is not None:
+            try:
+                hook()
+            except Exception:  # noqa: BLE001 - a hook never breaks a page
+                pass
 
     def _read_zones(self) -> Mapping[str, Any] | None:
         if self.zones_path is None or not Path(self.zones_path).exists():

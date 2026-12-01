@@ -31,7 +31,31 @@ RULE_APP = "Pazuzu: Govee app MQTT (internet only)"
 RULE_CAM = "Pazuzu: camera live video (internet only)"
 SAME_AS = {RULE_CAM: ("Pazuzu: Ring live video (internet only)",)}      # the hand-made one counts
 CAMERA_NAMES = (re.compile(r"^ring-[0-9a-f]{4,12}$", re.I),)             # Ring doorbells and cameras
+# BUILD 576 (a live firewall, 23 Nov 2026: three doorbells cut off while the card said "all enforced"): a Ring that gives DHCP no
+# name is still a Ring by its own address prefix. Ring Solutions' prefix, not a chip maker's (Texas Instruments' 34:15:13
+# is on other gadgets too, so it stays out).
+CAMERA_PREFIXES = ("b0:09:da",)
+LEASES_PATH = "/api/kea/leases4/search?rowCount=-1"
 _MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+
+
+def is_camera(mac: str, name: str) -> bool:
+    mac = (mac or "").lower()
+    nm = (name or "").split(".")[0]
+    return bool(_MAC.match(mac)) and (any(p.match(nm) for p in CAMERA_NAMES) or mac.startswith(CAMERA_PREFIXES))
+
+
+def cameras_from_leases(rows: Any) -> list[str]:
+    """The hardware addresses of doorbells and cameras in the firewall's own DHCP leases (Kea's search rows: hwaddr,
+    hostname), sorted. The firewall's record, so the check does not depend on the box feed being up."""
+    out = set()
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, Mapping):
+            continue
+        mac = str(r.get("hwaddr") or r.get("mac") or "").lower()
+        if is_camera(mac, str(r.get("hostname") or r.get("name") or "")):
+            out.add(mac)
+    return sorted(out)
 
 
 def port_alias_values(ports: Iterable[str]) -> dict:
@@ -73,8 +97,8 @@ def cameras(clients: Any, names: Mapping[str, str] | None = None) -> list[str]:
         if not isinstance(c, Mapping):
             continue
         mac = str(c.get("mac") or "").lower()
-        nm = str(c.get("name") or names.get(str(c.get("ip") or "")) or "").split(".")[0]
-        if _MAC.match(mac) and any(p.match(nm) for p in CAMERA_NAMES):
+        nm = str(c.get("name") or names.get(str(c.get("ip") or "")) or "")
+        if is_camera(mac, nm):
             out.add(mac)
     return sorted(out)
 
@@ -99,6 +123,12 @@ def state(aliases: Any, rules: Any, cams: list[str], have_lan: bool) -> dict:
 
 def done(st: Mapping) -> bool:
     return not (st.get("ports_missing") or st.get("rules_missing") or st.get("cams_missing"))
+
+
+def unread(st: Mapping) -> bool:
+    """BUILD 576: no doorbell or camera was found AND nothing could be read to look for one (no leases, no box feed).
+    An empty search is not a clean bill: the control is unverified, never enforced, on that."""
+    return not st.get("cams") and not st.get("cams_read", True)
 
 
 def findings(st: Mapping) -> list[str]:

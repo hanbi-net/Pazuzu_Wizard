@@ -1,4 +1,4 @@
-# Pazuzu beta 1 (build 566)
+# Pazuzu beta 1 (build 582)
 
 Pazuzu sets up your OPNsense firewall, over the firewall's own API.
 
@@ -27,7 +27,7 @@ left out too, so some choices do not show in a copy run from here.
 
 Beta 1 is a community collaboration. Fixes, firewalls the wizard got wrong, clearer words and plain reports are all
 welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says how to propose a change and what happens to it. Results from your own
-hardware go in [Hanbi_Hardware](https://github.com/ZachBovard/Hanbi_Hardware).
+hardware go in [Hanbi_Hardware](https://github.com/hanbi-net/Hanbi_Hardware).
 
 ## Licence and credits
 

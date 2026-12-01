@@ -100,6 +100,9 @@ IPV6_NONE_POLLS = 10  # how long a read waits for the keys before saying the app
 DEFAULT_WINDOW_NOTE = 5
 JOB_ENV_WAIT_SECONDS = 90.0   # a running job (rules being switched on) waits longer: it must not give up because a page read held the keys
 BACKGROUND_ENV_WAIT_SECONDS = 8.0   # the manager's own refreshes never hold the keys up for long, and never make a job wait
+SELF_READ_S = 3600                  # BUILD 580 (the maintainer, 30 Nov 2026: "ok"): on the box, the wizard reads the firewall's settings
+SELF_READ_FIRST_S = 45              # itself — hourly, once soon after it starts, and soon after any change it makes — and
+SELF_READ_AFTER_S = 20              # tells the box's own page the verdict, so a box no PC has read is never "not read yet"
 RIDE_OUT_READ_SECONDS = 60.0        # but a read that is only waiting on ANOTHER READ waits it out: reads end by themselves
 _who = threading.local()      # set on threads that run a job
 GRACE_SECONDS = 120      # a passkey touch also covers guarded rule changes for this long
@@ -1689,7 +1692,7 @@ class Wizard:
                     out["cert"] = self._cert_read(getter)
                 except Exception:
                     pass
-                try:                                         # DNS redirects on isolated networks; DNS over TLS
+                try:                                         # DNS redirects on every network with a port (home too, BUILD 579); DNS over TLS
                     out["dns_guard"] = self._dns_guard(getter)
                 except Exception as exc:
                     unread["dns_redirects"] = unread["dns_tls"] = unread["ntp_redirects"] = _read_words(exc)
@@ -1768,6 +1771,7 @@ class Wizard:
         acts.source = source
         source.actions = acts
         self._acts = acts
+        self._self_read_start()                           # BUILD 580: on the box only
         if not self._manager_open():
             # BUILD 494: the engine above (the box link, the checks) always runs; the manager's own window is beta 2,
             # and the beta 1 build does not carry its code at all (pazuzu_manager/).
@@ -1919,6 +1923,11 @@ class Wizard:
         if isinstance(got, dict) and got.get("version"):
             out = {"version": str(got.get("version"))[:20], "enrolled": bool(got.get("enrolled")),
                    "setup_done": bool(got.get("setup_done"))}
+            uf = got.get("updates_from")                 # BUILD 570: whose updates it takes, as the plugin says (0.7.27)
+            if isinstance(uf, list):
+                mine = self._update_key_short()
+                out["updates"] = {"computer": "computer" in uf, "release": "release" in uf,
+                                  "this_computer": bool(mine) and got.get("update_key") == mine}
             try:
                 from hanbi_box import VERSION
                 out["ours"] = VERSION
@@ -3101,7 +3110,8 @@ class Wizard:
         except Exception as exc:  # noqa: BLE001
             raise WizardError(f"The box did not take the update ({type(exc).__name__}).")
         if not isinstance(got, dict) or got.get("state") != "restarting":
-            raise WizardError(self._other_key_words(str((got or {}).get("error") or "The box did not take the update.")))
+            raise WizardError(self._other_key_words(str((got or {}).get("error") or "The box did not take the update."),
+                                                    self._open_box_state()))
         for _ in range(40):                          # it restarts its plugin; see it come back as the new one
             sleep(1.5)
             back = self._open_box_state()
@@ -3168,16 +3178,44 @@ class Wizard:
         return {"state": "updated", "version": ver}
 
     OTHER_KEY = ("This firewall's plugin only takes updates signed by where it was set up: the Pazuzu app (Hanbi's signed "
-                 "releases), or the device that first put it on. This copy of the wizard signs with this device's own key, "
-                 "so the firewall turned its update down. That is the firewall being careful, not a fault, and nothing was "
-                 "changed. Update it from the Pazuzu app. To have it take updates from this device instead, put the plugin "
-                 "on again from here with the plugin line.")
+                 "releases), or the device that first put it on. This copy of the wizard signs with this device's own "
+                 "key, so the firewall turned its update down. That is the firewall being careful, not a fault, and nothing "
+                 "was changed. Update it from the app or from the device that put it on. To have it take updates from "
+                 "this device instead, put the plugin on again from here with the plugin line.")
+    # BUILD 570 (the maintainer's laptop, 18 Nov 2026: told "update it from the Pazuzu app" when the firewall takes its
+    # updates from his main PC): when the plugin says whose updates it takes (0.7.27, /phone/state), the words say exactly that.
+    OTHER_KEY_FROM = {
+        (True, False): "the device that put it on, which is not this one",
+        (False, True): "Hanbi's releases, which the Pazuzu app sends",
+        (True, True): "the device that put it on (not this one), or Hanbi's releases from the Pazuzu app",
+    }
+    OTHER_KEY_DO = {
+        (True, False): "Update it from that device.",
+        (False, True): "Update it from the Pazuzu app.",
+        (True, True): "Update it from that device or from the app.",
+    }
 
     @classmethod
-    def _other_key_words(cls, error: str) -> str:
+    def _other_key_words(cls, error: str, state: dict | None = None) -> str:
         """BUILD 538 (the maintainer, 14 Nov 2026, a firewall the iPhone app had set up, the wizard run from another folder: "The
         update's signature did not check against the key this plugin trusts"): what that means, in plain words."""
-        return cls.OTHER_KEY if "did not check against the key this plugin trusts" in error else error
+        if "did not check against the key this plugin trusts" not in error:
+            return error
+        uf = (state or {}).get("updates_from")
+        key = ("computer" in uf, "release" in uf) if isinstance(uf, list) else None
+        if key not in cls.OTHER_KEY_FROM:
+            return cls.OTHER_KEY
+        return ("This firewall's plugin only takes updates signed by " + cls.OTHER_KEY_FROM[key] + ". This copy of the "
+                "wizard signs with this device's own key, so the firewall turned its update down. That is the firewall "
+                "being careful, not a fault, and nothing was changed. " + cls.OTHER_KEY_DO[key] + " To have it take "
+                "updates from this device instead, put the plugin on again from here with the plugin line.")
+
+    def _update_key_short(self) -> str:
+        """The first 16 hex of the SHA-256 of this computer's update key, as a plugin says the key it trusts (0.7.27)."""
+        try:
+            return hashlib.sha256(bytes.fromhex(self._signer().public_hex())).hexdigest()[:16]
+        except Exception:  # noqa: BLE001 - no key folder: this computer is not the one
+            return ""
 
     def _push_plugin(self, box, data: bytes, sleep, back, version: str | None = None, sig: str | None = None) -> None:
         from hanbi_box import VERSION
@@ -3188,7 +3226,8 @@ class Wizard:
                 raise WizardError("Could not read or make the signing key in your key folder.")
         got = box.push_update(data, version or VERSION, sig)
         if got.get("state") != "restarting":
-            raise WizardError(self._other_key_words(str(got.get("error") or "The plugin did not take the update.")))
+            raise WizardError(self._other_key_words(str(got.get("error") or "The plugin did not take the update."),
+                                                    self._open_box_state()))
         for _ in range(20):                      # the plugin restarts itself; see that it comes back as the new one
             sleep(1.5)
             if back():
@@ -3308,6 +3347,13 @@ class Wizard:
             time.sleep(1.0)
             up = self._box_up()
         if not up:
+            # BUILD 570 (the maintainer's laptop, 18 Nov 2026: "not answering yet" for good): a plugin that answers but is
+            # not linked to this computer never will here. Say so, and the by-hand way follows.
+            aboard = self._aboard() if not getattr(self, "phone", False) else None
+            if aboard:
+                return {"can": False, "why": "The plugin on this firewall is not linked to this device, so it cannot "
+                                             "set the time zone from here. Set it from the app or the device it is "
+                                             "linked to, or by hand below."}
             return {"can": False, "retry": True,
                     "why": "The plugin is not answering yet\u2026 this page tries again by itself."}
         box = self._acts.source.box
@@ -4817,7 +4863,7 @@ class Wizard:
         is no longer true, forget it, so no page claims it. Where the list cannot be read, nothing is touched."""
         keep = self._recall("admin_user")
         if not (keep or self._recall("root_off")):
-            return []
+            return self._learn_admin_from_firewall(session, report)
         try:
             rows = we.Engine(session, self.base_url.rstrip("/"), report)._rows(we.CAPS["user"])
         except Exception:                                   # noqa: BLE001 (any trouble reading: say nothing, change nothing)
@@ -4834,6 +4880,26 @@ class Wizard:
             self._forget("root_off")
             said.append("Root can sign in on the firewall again, so the wizard no longer says it is off.")
         return said
+
+    def _learn_admin_from_firewall(self, session, report) -> list[str]:
+        """BUILD 570 (the maintainer's laptop, 18 Nov 2026: "Your admin sign-in: not set up" on a firewall another computer
+        had set up). Reads only. What was set up is read from the firewall, not only from this computer's own notes:
+        root switched off means an admin sign-in of its own was made first (Pazuzu never switches root off before), and
+        when exactly one other user is switched on, that is the one."""
+        try:
+            rows = we.Engine(session, self.base_url.rstrip("/"), report)._rows(we.CAPS["user"])
+        except Exception:                                   # noqa: BLE001 (any trouble reading: say nothing, learn nothing)
+            return []
+        users = {str(r.get("name")): r for r in rows if isinstance(r, dict)}
+        off = lambda r: str(r.get("disabled", "0")) in ("1", "true")      # noqa: E731
+        if "root" not in users or not off(users["root"]):
+            return []
+        others = [n for n, r in users.items() if n != "root" and not n.startswith("pazuzu-") and not off(r)]
+        self._remember("root_off", True)
+        if len(others) == 1:
+            self._remember("admin_user", others[0])
+            return [f"Read from the firewall: its admin sign-in is {others[0]}, and root is switched off."]
+        return ["Read from the firewall: root is switched off, so an admin sign-in of its own was made before."]
 
     # BUILD 483 (the maintainer, 5 Nov 2026: "we had the wizard auto updating the plugin, where did it go"): box_link is kept. The
     # plugin and its code live in /root and outlive a reset to factory, so after one the link still answers, and the
@@ -5630,7 +5696,7 @@ class Wizard:
             return {}
 
     def _dns_guard(self, getter) -> dict:
-        """DNS redirects on the isolated networks and DNS over TLS (dns_guard.read), read only."""
+        """DNS redirects on every network with a port (the home network too since BUILD 579) and DNS over TLS (dns_guard.read), read only."""
         from pazuzu_core import dns_guard
         plugin = None
         try:
@@ -5670,9 +5736,18 @@ class Wizard:
         except Exception:
             status = None
         status = status if isinstance(status, dict) else {}
-        cams = iot_cloud.cameras(status.get("clients"), status.get("names"))
-        st = iot_cloud.state(aliases, rules, cams, lan is not None)
-        st.update(iot=iot, lan=lan)
+        cams = set(iot_cloud.cameras(status.get("clients"), status.get("names")))
+        cams_read = bool(status.get("clients"))
+        try:                                             # BUILD 576: the firewall's own leases too (the doorbells)
+            leases = getter(iot_cloud.LEASES_PATH)
+            rows = (leases or {}).get("rows") if isinstance(leases, dict) else None
+            if isinstance(rows, list):
+                cams_read = True
+                cams.update(iot_cloud.cameras_from_leases(rows))
+        except Exception:  # noqa: BLE001
+            pass
+        st = iot_cloud.state(aliases, rules, sorted(cams), lan is not None)
+        st.update(iot=iot, lan=lan, cams_read=cams_read)
         return st
 
     @staticmethod
@@ -5799,7 +5874,7 @@ class Wizard:
                     out["notes"].append("Your port forwards wait for the firewall check to run again (Check the firewall again).")
         except Exception as exc:
             unread("your port forwards", exc)
-        try:                                       # DNS redirects on the isolated networks, and DNS over TLS
+        try:                                       # DNS redirects on every network with a port (home too since BUILD 579), and DNS over TLS
             guard = self._dns_guard(getter)
             red, dot = guard.get("redirects") or {}, guard.get("dot") or {}
             ntp = guard.get("ntp_redirects") or {}              # time redirects, made with the DNS ones (BUILD 424)
@@ -6013,6 +6088,166 @@ class Wizard:
             raise WizardError("The card was not understood.")
         body = {"lines": lines, "as_of": str(d.get("as_of") or "")[:40], "brand": str(d.get("brand") or "")[:12]}
         return {"sent": self._box_tell("access_card", "/access_card", body)}
+
+    # -- BUILD 580: the box reads itself (the maintainer, 30 Nov 2026: "beta 3 acts just like the web test"; "ok" to hourly, after
+    # every change, and at start). On the box the plugin runs this wizard; its engine is the same one the PC manager
+    # uses, with the box's own keys from setup. So the box can do the manager's read on its own and tell its page.
+    def _self_read_start(self) -> None:
+        if not self.phone or getattr(self, "_self_read_thread", None) is not None:
+            return
+        acts = getattr(self, "_acts", None)
+        if acts is not None and getattr(acts, "source", None) is not None:
+            acts.source.on_forget = self._self_read_soon          # a change made here: read again soon
+
+        def go():
+            time.sleep(SELF_READ_FIRST_S)
+            while True:
+                self.self_read()
+                time.sleep(SELF_READ_S)
+        t = threading.Thread(target=go, daemon=True, name="self-read")
+        self._self_read_thread = t
+        t.start()
+
+    def _self_read_soon(self) -> None:
+        """One read, a little after a change, and only one however many changes come together."""
+        if not self.phone or getattr(self, "_self_read_pending", False):
+            return
+        self._self_read_pending = True
+
+        def go():
+            time.sleep(SELF_READ_AFTER_S)
+            self._self_read_pending = False
+            self.self_read()
+        threading.Thread(target=go, daemon=True, name="self-read-soon").start()
+
+    def self_read(self) -> dict:
+        """A fresh read of the firewall now and the verdict told to the box's page, timestamp refreshed even when
+        nothing changed. Best effort; never raises."""
+        try:
+            acts = getattr(self, "_acts", None)
+            if acts is None or getattr(acts, "source", None) is None:
+                return {"sent": False, "why": "no engine"}
+            with acts.source._lock:
+                acts.source._cache = None                        # not forget(): that would call this again
+            return self.box_verdict(force=True)
+        except Exception:  # noqa: BLE001
+            return {"sent": False}
+
+    # -- BUILD 581: the one "needs you" list (needs_list.py). the maintainer, 1 Dec 2026: "python is the construct that all platforms
+    # are going to follow" — the box says the items and their actions; every surface draws them and calls back.
+    def needs(self, read_only: bool = False) -> dict:
+        """The list, built from what the engine already knows. Each part that cannot be read is left out, never
+        guessed; the list is still a list."""
+        from pazuzu_core import needs_list as nd
+        controls, nags, looks, fw = [], [], [], None
+        acts = getattr(self, "_acts", None)
+        try:
+            st = acts.source.state(None) if acts is not None else {}
+            if st.get("source") != "sample":
+                controls = [c for c in (st.get("controls") or []) if isinstance(c, dict)]
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            nags = self.pending_nags()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if acts is not None and self._box_up():
+                status = (acts.source.box.read() or {}).get("status") or {}
+                for page in ((status.get("display") or {}).get("pages") or []):
+                    if isinstance(page, dict) and page.get("id") == "blocks":
+                        looks = list(((page.get("summary") or {}).get("look")) or [])
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            fw = self.firmware()
+        except Exception:  # noqa: BLE001
+            fw = None
+        got = nd.build(controls, nags, looks, fw, read_only=read_only)
+        self._needs_last = got
+        return nd.public(got)
+
+    def needs_act(self, d) -> dict:
+        """One item, one action, through the same calls the manager uses (and their gate, so a write asks for the
+        passkey the same way). {"id", "action"} -> what that call returned, plus "item"."""
+        from pazuzu_core import needs_list as nd
+        d = d if isinstance(d, dict) else {}
+        item_id, action_id = str(d.get("id") or ""), str(d.get("action") or "")
+        held = getattr(self, "_needs_last", None) or {}
+        item = nd.find(held, item_id)
+        if item is None:                                  # the list may be stale: build it once more and look again
+            self.needs()
+            item = nd.find(getattr(self, "_needs_last", None) or {}, item_id)
+        if item is None:
+            raise WizardError("That is not on the list any more. It may be done; the list is read again.")
+        action = nd.action_of(item, action_id)
+        if action is None:
+            raise WizardError("That is not one of the choices for this item.")
+        kind = item["kind"]
+        if action.get("explain"):
+            return {"item": item_id, "explain": action["explain"]}
+        if action.get("view"):
+            return {"item": item_id, "open": action["view"]}
+        if action.get("box"):                             # the box's own call (keep blocking, allow for 30 s)
+            acts = getattr(self, "_acts", None)
+            if acts is None or not self._box_up():
+                raise WizardError("The box is not reachable from here right now.")
+            got = acts.source.box.post(str(action["box"]["call"]), dict(action["box"].get("body") or {}))
+            return {"item": item_id, "box": got if isinstance(got, dict) else {"ok": True}}
+        if kind == "drift" and action_id == "fix":
+            return dict(self.happy_finish_start(), item=item_id)
+        if kind == "newcomer" and action_id == "quarantine":
+            return dict(self.quarantine_add(dict(item.get("_quarantine") or {})), item=item_id)
+        if kind == "allow":
+            offer = dict(item.get("_offer") or {})
+            if action_id == "ignore":
+                return dict(self.ignore_offer({"allow": offer.get("allow") or offer.get("promote") or {}}), item=item_id)
+            if action_id == "allow":
+                return dict(self.block_allow(dict(offer.get("allow") or {})), item=item_id)
+            if action_id == "promote":
+                return dict(self.promote_port(dict(offer.get("promote") or {})), item=item_id)
+        if kind == "nag" and item_id == "nag:relay":
+            return dict(self.private_relay_choose({"choice": "allow" if action_id == "let" else "keep"}), item=item_id)
+        if kind == "update":
+            return dict(self.firmware_reboot() if action_id == "reboot" else self.firmware_update(), item=item_id)
+        raise WizardError("Nothing is wired to that choice yet.")
+
+    def box_verdict(self, force: bool = False) -> dict:
+        """BUILD 573 (the maintainer, 20 Nov 2026: "1 and 2"): what this manager found, told to the box so the box's own page,
+        the one the phone and the Windows app show as "Box", says the same facts as this page's Home: how many
+        controls are enforced, which drifted (by title), and the newcomers it would cut off. Read only there; the
+        fixing stays here with the passkey. Sent only when it changed (`force` sends it anyway, so the box's own
+        hourly read refreshes its timestamp); the box keeps it (hanbi_box/verdict.py). BUILD 580: on the box the
+        body says `by: "box"`, so the page says the box read itself."""
+        try:
+            st = self._acts.source.state(None) if self._acts is not None else {}
+        except Exception:  # noqa: BLE001
+            return {"sent": False}
+        controls = [c for c in (st.get("controls") or []) if isinstance(c, dict)]
+        if not controls or st.get("source") == "sample":
+            return {"sent": False}
+        counts = {k: sum(1 for c in controls if c.get("status") == k) for k in ("enforced", "drifted", "unverified")}
+        try:
+            newcomers = [str(n.get("text") or "")[:200] for n in self.quarantine_suggestions()][:3]
+        except Exception:  # noqa: BLE001
+            newcomers = []
+        try:                                          # BUILD 582: the list's cost rides along, so the box's happiness is 100 less the list
+            from pazuzu_core import needs_list as nd
+            self.needs()
+            needs_cost = nd.cost(getattr(self, "_needs_last", None) or {}, skip=("look",))
+        except Exception:  # noqa: BLE001
+            needs_cost = None
+        body = dict(counts, of=len(controls),
+                    drifted_titles=[str(c.get("title") or c.get("id") or "")[:60] for c in controls if c.get("status") == "drifted"][:12],
+                    newcomers=newcomers, by="box" if self.phone else "manager")
+        if needs_cost is not None:
+            body["needs"] = needs_cost
+        if not force and getattr(self, "_box_verdict_said", None) == body:
+            return {"sent": False, "same": True}
+        sent = self._box_tell("verdict", "/verdict", body)
+        if sent:
+            self._box_verdict_said = body
+        return {"sent": sent}
 
     def _box_tell(self, ability: str, path: str, body: dict) -> bool:
         try:
@@ -6650,6 +6885,33 @@ class Wizard:
         except Exception:
             pass                                       # the box drops an unanswered request by itself
 
+    SCREEN_CALLS = ("/blocks/mute", "/ask")
+
+    def box_act(self, d) -> dict:
+        """BUILD 571 (the maintainer, 19 Nov 2026: "all", the consistency check: the Screen tab drew the Blocks page's buttons and
+        they did nothing). One button of the box's layout, sent as it says (docs/architecture/display_parts.md,
+        Actions): only the calls that change nothing on the firewall. "Keep blocking" changes what the page raises;
+        "Allow 30 s" asks, and the ask is approved here with the passkey like one from the box's screen. The answer
+        is the box's own, with its `said`."""
+        import urllib.error
+        d = d if isinstance(d, dict) else {}
+        call, body = d.get("call"), d.get("body") if isinstance(d.get("body"), dict) else {}
+        if call not in self.SCREEN_CALLS or len(json.dumps(body)) > 1024:
+            raise WizardError("That button can't be pressed from here.")
+        if not self._box_up():
+            raise WizardError("The manager is not linked to the box.")
+        try:
+            got = self._acts.source.box.post(call, body)
+        except urllib.error.HTTPError as exc:
+            try:
+                why = (json.loads(exc.read(4096) or b"{}") or {}).get("error")
+            except ValueError:
+                why = None
+            raise WizardError(str(why or "The box said no (%d)." % exc.code))
+        except (OSError, ValueError) as exc:
+            raise WizardError("The box did not answer (%s)." % type(exc).__name__)
+        return got if isinstance(got, dict) else {}
+
     def box_ask_answer(self, d) -> dict:
         """Approve (the same change the manager makes from its own lists, with the passkey) or turn down the box screen's
         request. The box is told how it went once the change is done."""
@@ -7108,7 +7370,18 @@ class Wizard:
                                "dns": (base_host_port(self.base_url)[0] if mode == "full" else "")})
         self._remember("vpn_host", host)
         self.write_vpn_peer({"name": r["device"], "public": r["public"], "address": r["address"].split("/")[0]})
-        return {"device": r["device"], "address": r["address"], "svg": r["svg"], "config": r["config"]}
+        return {"device": r["device"], "address": r["address"], "svg": r["svg"], "config": r["config"],
+                "on_demand": self.vpn_on_demand()}
+
+    def vpn_on_demand(self) -> dict:
+        """BUILD 572 (vpn_staying_on.md, option 4): what to put in the WireGuard app so the tunnel is off at home and on
+        everywhere else, with the home Wi-Fi's names when this box made them (home_wifi.json), else a blank to fill."""
+        names = [n["ssid"] for n in (self.home_wifi_state() or {}).get("networks") or [] if n.get("ssid")]
+        words = ("On an iPhone, let it switch itself: in the WireGuard app open the tunnel, Edit, On-Demand Activation: "
+                 "Cellular on, Wi-Fi on, SSID: Except these, and list "
+                 + (", ".join(names) if names else "your home Wi-Fi's names")
+                 + ". Then it is off at home and on everywhere else.")
+        return {"wifi_names": names, "words": words}
 
     def _wan_address(self) -> str:
         """The firewall's own internet-side address, when it is a public one (a private one means another router is in front)."""
@@ -7773,12 +8046,83 @@ class Wizard:
         except Exception:  # noqa: BLE001
             return None
 
+    RELAY_NAMES = ("mask.icloud.com", "mask-h2.icloud.com")   # the two names iOS asks for; turned away = "no relay here"
+    RELAY_EVERY = 600.0
+
+    def private_relay(self) -> dict:
+        """BUILD 575 (the maintainer, 23 Nov 2026: a nag bar that asks whether the firewall should let iCloud Private Relay through,
+        with an explainer). The block lists turn away the two names an iPhone asks for, which is Apple's own way for a
+        network to say no relay here; the phone then asks once per network. With the relay on, Safari's traffic leaves
+        the phone through Apple and this firewall sees none of it. Read from the firewall's DNS log every ten minutes:
+        {"blocked": n, "choice": "allow"|"keep"|None}. The bar shows while phones are turned away and nothing is chosen."""
+        now = time.time()
+        got = getattr(self, "_relay_read", None)
+        if got is None or now - got[0] > self.RELAY_EVERY:
+            n = 0
+            getter = self._api_getter()
+            if getter is not None:
+                from pazuzu_core import dns_allow
+                for name in self.RELAY_NAMES:
+                    try:
+                        n += len(dns_allow.trace(getter, name).get("blocked") or [])
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._relay_read = got = (now, n)
+        choice = self._recall("private_relay")
+        return {"blocked": got[1], "choice": choice.get("choice") if isinstance(choice, dict) else None}
+
+    def private_relay_choose(self, d) -> dict:
+        """Keep it blocked (remembered, the bar goes) or let it through (both names on the block lists' allow list, with
+        one passkey, as the Blocks page's Allow does; remembered)."""
+        d = d if isinstance(d, dict) else {}
+        choice = str(d.get("choice") or "")
+        if choice not in ("allow", "keep"):
+            raise WizardError("Say allow or keep.")
+        if choice == "keep":
+            self._remember("private_relay", {"choice": "keep", "at": time.time()})
+            return {"kept": True}
+        from pazuzu_core import dns_allow
+        if not self._can_change():
+            raise WizardError("Register your passkey first.")
+        session = self._installer_session()
+        base = self.base_url.rstrip("/")
+        probe = self._probe
+
+        def work() -> dict:
+            said, outs_all = [], []
+            for name in self.RELAY_NAMES:
+                da = dns_allow.DnsAllow(we.Engine(session, base, probe))
+                try:
+                    outs = da.apply(da.plan(name), lambda digest, lines: self.window_gate(digest, list(lines)))
+                except we.WriteError as exc:
+                    raise WizardError(str(exc))
+                said += list(da.said)
+                outs_all += list(outs or [])
+            if outs_all:
+                self._last_write = (wb.Undoer(), outs_all)
+            self._remember("private_relay", {"choice": "allow", "at": time.time()})
+            self._relay_read = None
+            return {"lines": said + ["iCloud Private Relay is let through. iPhones stop asking; their Safari traffic now "
+                                     "leaves through Apple, unseen by this firewall."], "can_undo": bool(outs_all)}
+
+        return self._start("dns-allow", work)
+
     def pending_nags(self) -> list:
         """Things still to do, for the bar at the top of the manager. Each leaves when it is done."""
         out = []
         if self.keys_state in ("stale", "none") or not self._key_file(en.WRITE).exists():
             return out
         out += self._suggestions_cached()
+        try:
+            relay = self.private_relay()
+        except Exception:  # noqa: BLE001
+            relay = {"blocked": 0, "choice": None}
+        if relay["blocked"] and not relay["choice"]:
+            out.append({"text": "iPhones and iPads here asked about iCloud Private Relay and were turned away (%d times). "
+                                "With the relay on, Safari's traffic leaves the phone through Apple and this firewall "
+                                "sees none of it: no blocking, no device view. Keep it blocked, and the phone asks once "
+                                "per network (tap Use Without Private Relay), or let it through?" % relay["blocked"],
+                        "relay": True, "label": "Let it through"})
         self._vpn_already_there()
         if not self._recall("vpn_instance"):
             out.append({"text": "The VPN is not set up yet.", "view": "vpn", "label": "Set it up"})
@@ -9948,6 +10292,24 @@ class ManagerActions:
         except Exception:
             return []
 
+    def needs(self):                              # BUILD 581: the one "needs you" list, for the console's Home too
+        try:
+            return self.w.needs()
+        except Exception:
+            return {"items": [], "count": 0, "read_only": False}
+
+    def needs_act(self, d):
+        return self._call(self.w.needs_act, d)
+
+    def box_verdict(self):                        # BUILD 573: told to the box after each read of the state; best effort
+        try:
+            return self.w.box_verdict()
+        except Exception:
+            return {"sent": False}
+
+    def private_relay_choose(self, d):            # BUILD 575: the nag bar's two answers
+        return self._call(self.w.private_relay_choose, d)
+
     def vpn_on(self):
         return self._call(self.w.vpn_on)
 
@@ -10099,6 +10461,9 @@ class ManagerActions:
 
     def box_ask_answer(self, d):
         return self._call(self.w.box_ask_answer, d)
+
+    def box_act(self, d):
+        return self._call(self.w.box_act, d)
 
     def quarantine_add(self, d):
         return self._call(self.w.quarantine_add, d)
@@ -10555,7 +10920,7 @@ def plugin_present() -> bool:
         return importlib.util.find_spec("hanbi_box") is not None
     except (ImportError, ValueError):
         return False
-BUILD = 566
+BUILD = 582
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10667,6 +11032,7 @@ const web=(rest)=>'https:'+'//'+rest;
 // uses a line gets it; with the manager open (the maintainer's --manager, a Hanbi's phone setup) the lines stay as they were.
 const BETA1_WORDS=[
   ['or skip and set zones up any time in the manager','or skip and set zones up later by running this setup again'],
+  ['Zones with no port of their own (Smart devices, Guests, KidsNet) are set up in the manager.','Zones with no port of their own (Smart devices, Guests, KidsNet) are set up by running this setup again.'],   // BUILD 577: the Ports card
   ['you can set zones up any time in the manager','you can set zones up later by running this setup again'],
   ['on an OpenWrt access point, the manager’s Wi-Fi section tags it for you after setup','on an OpenWrt access point, read it in the card above and this setup tags it for you'],
   ['and the manager flags the network as not-done until you scramble','and the network counts as not done until you scramble'],
@@ -10779,6 +11145,9 @@ function fail(e){
   // BUILD 520 (the maintainer, 12 Nov 2026: "hitting read it it did nothing i could notice"): the red line sits under the page, and
   // on a long page the button that caused it is screens above. It is brought into view when it is said.
   try{ if(msg) $('err').scrollIntoView({behavior:'smooth', block:'center'}); }catch(x){}
+  // BUILD 574 (the maintainer, 23 Nov 2026: "if there is an error we can't get stuck at that page without a back button")
+  if(msg){ const t=el('button','Try again','quiet'); t.onclick=()=>{ $('err').textContent=''; ui.dropped=null; refresh().catch(fail); }; $('err').append(' ', t);
+    const to=(ui.light?LIGHT_BACK:BACK)[ui.at]; if(to){ const b=el('button','Back','quiet'); b.onclick=()=>{ goBack(to); refresh().catch(fail); }; $('err').append(' ', b); } }
   if(/no longer recognises|different security certificate/.test(msg)){
     const b=el('button','Set the old keys aside','quiet');
     b.onclick=async()=>{ b.disabled=true; try{ const r=await post('/api/keys/aside',{}); $('err').textContent='The old keys were moved to a folder called '+(r.folder||'(none)')+' beside them. Sign in again.'; ui.force=null; ui.autoFound={}; await refresh(); }catch(x){ $('err').textContent=x.message||String(x); } };
@@ -11061,7 +11430,7 @@ async function refresh(){
     // the rules in three runs (allow, old allow-everything off, blocking), and your own admin sign-in
     // LAST — on the way out, right before Finish, once the lifeline and allow rules already protect the way in.
     if(!handled('zones')){ if((!st.zones || !st.zones.deployable) && await autoZones(st)) return refresh();
-      if(st.phone && st.zones && st.zones.deployable){ ui.skipped.zones=true; saveUi(); return refresh(); }   // BUILD 477: the ports are bound; the rest is the manager's
+      if(st.phone && st.zones && st.zones.deployable){ rail(1); return portsCard(body, st); }   // BUILD 577: the ports are bound (BUILD 477 skipped this step without a word); say which is which, with Change
       rail(1); return zonesStep(body, st, job); }
     if(st.phone && !handled('homewifi')){ rail(4,true); return homeWifiStep(body, st, job); }   // BUILD 482: Hanbi's own Wi-Fi
     if(st.phone && !handled('wayback') && ui.force!=='wayback'){ ui.skipped.wayback=true; saveUi(); return refresh(); }   // BUILD 477: the phone over Bluetooth is the way back
@@ -11088,14 +11457,24 @@ async function refresh(){
   if(!st.light && !handled('wayin')){ rail(2); return wayInStep(body, st, job); }   // BUILD 493: a way in before the rules go on
   rail(2); return rulesStep(body, st, job);
 }
-function schedule(){ if(polling) return; polling=setTimeout(async()=>{ polling=null; try{ await refresh(); }catch(e){ fail(e); } }, 1000); }
+const DROPPED=/Failed to fetch|NetworkError|Load failed|network connection was lost|cancelled|The request timed out/i;
+// BUILD 574 (the maintainer's DIY run, 23 Nov 2026: step 5 restarted the access point's Wi-Fi, the phone dropped off it, and the page
+// sat on "Load failed" with no way on). A request that got no answer while a job runs is the phone off the network, not
+// a failure: say so, keep asking every few seconds, and carry on as soon as one answers.
+function schedule(){ if(polling) return; polling=setTimeout(async()=>{ polling=null;
+  try{ await refresh(); ui.dropped=null; }
+  catch(e){ const m=(e&&e.message)||String(e);
+    if(DROPPED.test(m)){ if(!ui.dropped) ui.dropped=Date.now(); const s=Math.floor((Date.now()-ui.dropped)/1000);
+      $('err').textContent='Waiting for your phone to be back on the network ('+Math.floor(s/60)+':'+String(s%60).padStart(2,'0')+'). If its Wi-Fi changed names, join the new one; this page carries on by itself.';
+      polling=null; schedule(); return; }
+    fail(e); } }, ui.dropped ? 3000 : 1000); }
 const STEP_WORDS={toggle_rule:'Switch a rule on or off', set_description:'Write the note on a rule'};
 const STEP_STATE={pending:'waiting',attempted:'working',applied:'done',undone:'undone',undo_failed:'could not undo'};
 const STEP_MARK={pending:'○', attempted:'…', applied:'✓', undone:'↩', undo_failed:'✗'};
 // BUILD 481: under "Working…", for a job with no progress bar of its own: what it is doing in plain words, and how long
 // it has been at it, counted from when this page first saw it.
 const JOB_WORDS={
-  'write-zone-vlans':'Making the Smart devices and Guest networks on your Hanbi, then the Wi-Fi on your access point. Its Wi-Fi restarts: about a minute.',
+  'write-zone-vlans':'Making the Smart devices and Guest networks on your Hanbi, then the Wi-Fi on your access point. Its Wi-Fi restarts: about a minute. Your phone drops off the old Wi-Fi while it does; join the new one when it appears, and this page carries on by itself.',
   'write-zone-vlans:pc':'Setting up the networks on the firewall: each port or VLAN, its addresses, and who hands them out. About a minute.',
   'ap-join':'Joining the access point\u2019s Wi-Fi with a spare radio on the firewall, then waiting for it to hand the firewall an address. Up to two minutes.',
   'shield-levels':'Switching on the block lists, the ad lists and packet inspection. The lists download now, which can take a few minutes.',
@@ -11111,7 +11490,8 @@ function busyLines(job){
   const c=el('div',undefined,'card'); c.dataset.busy='1';
   if(!ui.jobT || ui.jobT.id!==job.id) ui.jobT={id:job.id, at:Date.now()};
   const s=Math.max(0, Math.floor((Date.now()-ui.jobT.at)/1000));
-  { const w=(!ui.phone && JOB_WORDS[job.kind+':pc']) || JOB_WORDS[job.kind]; if(w) c.append(el('p',w)); }   // BUILD 514: a PC's setup has no Hanbi and may have no access point
+  { let w=(!ui.phone && JOB_WORDS[job.kind+':pc']) || JOB_WORDS[job.kind]; if(w) c.append(el('p',w)); }   // BUILD 514: a PC's setup has no Hanbi and may have no access point
+  if(ui.phone && job.kind==='write-zone-vlans'){ const nm=ui.hw&&ui.hw.plan&&ui.hw.plan.names&&ui.hw.plan.names.trusted; if(nm) c.append(el('p','The new home Wi-Fi is called '+nm+'. Its password is on the next page, and on the Hanbi\u2019s screen.','mut')); }   // BUILD 574
   // the lines themselves only where they are written for a person (your admin's steps); the others are for the log
   const last=job.kind==='write-admin-finish' ? (job.lines||[]).filter(t=>t && String(t).trim()).slice(-3) : [];
   if(last.length){ const ul=el('ul'); last.forEach(t=>ul.append(el('li',String(t)))); c.append(ul); }
@@ -11258,7 +11638,7 @@ function ispHelp(){
 function rootCard(body){
   const c=el('div',undefined,'card'); c.append(el('h2','Shut the factory root account'));
   c.append(el('p','The factory account is the first thing anyone tries. Shut it for the web page and SSH once you have another way in. Pazuzu never does this for you, and its own accounts are not affected.','mut'));
-  const need=[]; if(!ui.done.admin) need.push('Make your own admin sign-in and sign in with it from a second window.');
+  const need=[]; if(!(ui.done.admin||(typeof st!=='undefined'&&st&&(st.admin_user||st.root_off)))) need.push('Make your own admin sign-in and sign in with it from a second window.');
   const pwd=el('input'); pwd.type='checkbox'; const pl=el('label'); pl.append(pwd, document.createTextNode(' root has a strong password that I have written down. The firewall\u2019s own screen still accepts it.'));
   const steps=el('div');
   const draw=()=>{ steps.replaceChildren();
@@ -11792,10 +12172,17 @@ async function firmwareStep(body, st, job){
   body.append(c);
   body.append(clockCard());
   if(f.offline||f.state==='unknown') body.append(consoleHelp());
-  if(f.state!=='current' && f.state!=='unchecked' && !f.offline){
+  // BUILD 568 (the maintainer, 18 Nov 2026, the firmware step showed "Update it now" and this card together, one saying "It does
+  // not restart the firewall" and this one "It may restart once": "1-2"): the steps on the firewall's own page are shown
+  // only when this page has no Update it now button (the firewall could not say, or the installer account is closed),
+  // and they say a restart only as the firewall does.
+  const ownButton = f.state==='update' && !f.offline && !f.needs_reboot && !(ui.installer===false && !ui.phone);
+  if(f.state!=='current' && f.state!=='unchecked' && !f.offline && !f.needs_reboot && !ownButton){
+    const restart = f.state==='update' ? (f.update_restarts ? 'It restarts once to finish: wait for it to come back.' : 'Wait for it to finish.')
+      : 'It may restart once. Wait for it to come back.';
     body.append(handoff('firmware',{title:'Update it first', steps:[
       'Open the firewall’s Firmware page (the button).',
-      'Press Check for updates, then Update. It may restart once. Wait for it to come back.',
+      'Press Check for updates, then Update. '+restart,
       'Come back here and press Check again.'], link:'/ui/core/firmware', linkLabel:'Open Firmware'}));
   }
   const again=el('button','Check again','quiet'); again.onclick=()=>refresh().catch(fail);
@@ -11856,7 +12243,9 @@ function pluginCard(bs, title){
     if(bs.aboard){
       const ab=bs.aboard;
       pc.dataset.aboard='1';
-      pc.append(el('p','A plugin is already on this firewall: version '+ab.version+'.'+(ab.enrolled ? ' It was set up from the Pazuzu app, and a phone holds its key.' : '')));
+      // BUILD 570 (the maintainer's laptop, 18 Nov 2026): whose updates it takes, as the plugin says; never guessed from a phone.
+      const up=ab.updates, from=up ? [up.computer ? (up.this_computer ? 'this device' : 'another device') : '', up.release ? 'the Pazuzu app\u2019s releases' : ''].filter(Boolean) : [];
+      pc.append(el('p','A plugin is already on this firewall: version '+ab.version+'.'+(from.length ? ' It takes updates from '+from.join(' and ')+'.' : '')+(ab.enrolled ? ' A phone holds its key.' : '')));
       pc.append(el('p','This device is not linked to it, and does not need to be. Carry on without the plugin below: the setup works over the firewall\u2019s own API, and the plugin stays as it is for the app.','mut'));
       const dt=document.createElement('details'); dt.dataset.linkToo='1'; dt.open=!!bs.command||!!ui.linkToo; dt.addEventListener('toggle',()=>{ ui.linkToo=dt.open; }); { const sm=el('summary','Link this device to it as well'); sm.addEventListener('click',()=>{ ui.linkToo=!dt.open; }); dt.append(sm); }   // the click is noted at once: the page may be drawn again before 'toggle' comes
       dt.append(el('p','The line below puts this device\u2019s copy of the plugin'+(ab.ours ? ' (version '+ab.ours+')' : '')+' in place of the one aboard'+((ab.ours && ab.ours!==ab.version) ? ', which is version '+ab.version : '')+', and gives this device its own link. The phone\u2019s sign-in stays. From then on the firewall also takes plugin updates from this device.','mut'));
@@ -11948,8 +12337,8 @@ function earlyPlugin(body){
   const c=el('div',undefined,'card'); c.dataset.earlyPlugin=e.state;
   if(e.state==='sending') c.append(el('h2','Updating your box\u2019s software'), el('p','From '+e.from+' to '+e.to+'. About a minute: the box restarts its plugin by itself.','mut'));
   else if(e.state==='done') c.append(el('h2','Your box\u2019s software is up to date'), el('p','It is on '+e.to+' now.','mut'));
-  else if(/only takes updates signed by where it was set up/.test(e.why)){ c.dataset.earlyPlugin='other-key';   // BUILD 538: not a failure
-    c.append(el('h2','This firewall\u2019s plugin is updated from the Pazuzu app'), el('p',e.why,'mut')); }
+  else if(/only takes updates signed by/.test(e.why)){ c.dataset.earlyPlugin='other-key';   // BUILD 538: not a failure
+    c.append(el('h2','This firewall\u2019s plugin takes its updates from elsewhere'), el('p',e.why,'mut')); }   // BUILD 570
   else c.append(el('h2','The box\u2019s software was not updated'), el('p',e.why,'mut'), el('p','The plugin line still works: it is on the plugin step.','mut'));
   body.append(c);
 }
@@ -12111,7 +12500,8 @@ function staleInstall(job, where, waiting){
   if(ui.fwInstalled){          // BUILD 517: the update is in and a restart is waiting; "Update it now" again was a toe catcher
     c.append(el('h2','The firewall has to restart first'), el('p', ui.trialNow
       ? 'It will not install anything until it has restarted after its update, and a live disc keeps nothing through a restart. The name plugin can be tried once the firewall is installed to disk. Press Not now below.'
-      : 'It will not install anything until it has restarted after its update. Go back to the version step and press Restart the firewall now, then press the install button again.','mut'));
+      : 'It will not install anything until it has restarted after its update. Restart it here, then press the install button again.','mut'));
+    if(!ui.trialNow){ const rb=el('button','Restart the firewall now'); rb.dataset.fwReboot='1'; rb.onclick=()=>{ ui.fwFrom=where||''; return act(rb,()=>post('/api/firmware/reboot',{})); }; c.append(rb); }   // BUILD 578
     return c; }
   c.append(el('h2','The firewall has to be updated first'), el('p','It will not install anything until it is on its newest version. Pazuzu can run that update for you. It takes a few minutes and does not restart the firewall by itself. Then press the install button again.','mut'));
   const b=el('button','Update it now'); b.dataset.fwUpdate='1'; b.onclick=()=>{ ui.fwFrom=where||''; return act(b,()=>post('/api/firmware/update',{})); }; c.append(b);
@@ -12380,6 +12770,22 @@ async function wayStep(body, st, lstep){
 
 // When the firewall already has its internet port and its home port assigned, Pazuzu saves that mapping itself (see
 // auto_zones) and skips the ports page. The page still shows when something is missing or unclear.
+// BUILD 577 (the maintainer's DIY run, 23 Nov 2026: "didn't see network interface setup come to think of it"): on the phone the
+// firewall's own internet and home ports already stand, so BUILD 477 went past the Ports step without a word. Now the
+// step says which port is which and offers Change (the full Ports page); That's right goes on to Wi-Fi as before.
+async function portsCard(body, st){
+  body.append(head(2,'Ports','The firewall already knows which port is the internet and which is home. Check them against the cables; change them only if a cable is in a different port.'));
+  const c=el('div',undefined,'card'); c.dataset.portsCard='1'; c.append(el('h2','Which port is which'));
+  let data=null; try{ data=await get('/api/interfaces'); }catch(e){}
+  const a=(st.zones&&st.zones.assignments)||{};
+  const name=(z,id)=>{ const dev=(a[z]||{}).device||''; const i=data&&(data.interfaces||[]).find(x=>x.device===dev)||data&&(data.interfaces||[]).find(x=>(x.identifier||'').toLowerCase()===id); return i?portLabel(i):(dev||'not set'); };
+  const ul=el('ul'); ul.append(el('li','The internet: '+name('wan','wan')), el('li','Home: '+name('trusted','lan'))); c.append(ul);
+  c.append(el('p','The firewall’s own name for the port, then the port’s short name (as printed on the firewall’s Interfaces page). Zones with no port of their own (Smart devices, Guests, KidsNet) are set up in the manager.','mut'));
+  body.append(c);
+  const keep=el('button','That’s right'); keep.dataset.portsKeep='1'; keep.onclick=()=>{ ui.skipped.zones=true; saveUi(); refresh().catch(fail); };
+  const change=el('button','Change','quiet'); change.dataset.portsChange='1'; change.onclick=()=>{ ui.force='zones'; refresh().catch(fail); };
+  body.append(bar('Keep these and go on to Wi-Fi.', keep, change));
+}
 async function autoZones(st){
   if(ui.autoZoned) return false; ui.autoZoned=true;
   try{ const z=await post('/api/zones/auto',{}); return !!z.done; }catch(e){ return false; }
@@ -12641,8 +13047,9 @@ async function allsetStep(body, st, job){
   const ar = inR.status==='fulfilled' && inR.value.after_rules; if(ar && ar.after===false && ar.line) open.unshift(ar.line);
   // BUILD 549 (the maintainer's run, 16 Nov 2026; 17 Nov: soften it): a skipped Admin step is the person's own choice, not a fault, so
   // this is a reminder of what is still to do, not "Error:" in the colour of something broken.
-  if(!ui.done.admin) body.append(el('div','Still to do: an admin sign-in of your own. The factory account is still the only way in.'+(ui.managerOpen ? ' The management app will flag this until it is fixed.' : ' Run the setup steps again to make one: the Admin step.'),'card'));
-  if(!ui.done.admin) open.push('Your own admin sign-in isn’t confirmed, so the factory account is still your way in.');
+  const ownAdmin570=!!(ui.done.admin||st.admin_user||st.root_off);   // BUILD 570: what the firewall says counts too
+  if(!ownAdmin570) body.append(el('div','Still to do: an admin sign-in of your own. The factory account is still the only way in.'+(ui.managerOpen ? ' The management app will flag this until it is fixed.' : ' Run the setup steps again to make one: the Admin step.'),'card'));
+  if(!ownAdmin570) open.push('Your own admin sign-in isn’t confirmed, so the factory account is still your way in.');
   if(ui.skipped.reach==='waiting') open.push('Reach home from outside is waiting for the internet: the home name and the VPN are not set up yet.');
   else if(!st.vpn_instance) open.push('The VPN is not set up yet. The manager has a VPN tab for it.');
   if(sf){ if(!sf.ips) open.push('Packet inspection (IPS) is off.'); }
@@ -12668,7 +13075,7 @@ async function allsetStep(body, st, job){
    ['Its page right now', ac.host ? ac.host+', port '+ac.web_port_now : 'its address'],
    ['A new port for its page', ac.web_port ? ac.web_port+' (planned: not switched yet)' : 'not planned yet'],
    ['Secure shell', 'on your access card, next']]).concat([
-   ['Your admin sign-in', ui.done.admin?'the one you made':'not set up'],
+   ['Your admin sign-in', st.admin_user ? st.admin_user : (ui.done.admin||st.root_off) ? 'the one you made' : 'not set up'],
    ['Packet inspection', ids.detail],
    ['Lists', sf ? ('block lists '+(sf.block?'on':'off')+', ad lists '+(sf.ads?'on':'off')) : 'not read yet'],
    ['Wi-Fi backup', ui.done.hotspot?'set up':'not set up']]).filter(([a])=>!(a==='Wi-Fi backup' && ui.pluginOffered===false)).forEach(([a,b])=>il.append(el('li',a+': '+b)));   // BUILD 513: the backup is the plugin's
@@ -13433,6 +13840,7 @@ function reachQr(r){
   const ol=el('ol'); ['Open the WireGuard app on your phone and press +.','Choose Scan from QR code and point it at the picture.','Name it, switch it on, and try it away from your home Wi-Fi.'].forEach(t=>ol.append(el('li',t))); c.append(ol);
   c.append(el('p','This picture is shown here only. It is never saved and is gone when you close or reload this page.','mut'));
   }
+  if(r.on_demand&&r.on_demand.words) c.append(el('p', r.on_demand.words, 'mut'));   // BUILD 572: off at home by itself
   const det=el('details'); det.append(el('summary','Cannot scan? Use the settings as text')); const pre=el('pre'); pre.textContent=r.config||''; det.append(pre, copyButton(r.config||'','Copy the settings')); c.append(det);
   const hide=el('button','Hide it now','quiet'); hide.onclick=()=>{ ui.vpnPeer=null; ui.boxQr=null; refresh().catch(fail); }; c.append(hide);
   return c;
@@ -13446,12 +13854,20 @@ async function reachStep(body, st, job){
   const wr=writeResult(st,['write-ddns','write-vpn','write-peer']); if(wr) body.append(wr);
   // BUILD 514 (the maintainer, live disc, 12 Nov 2026: "maybe grey out the dydns plugin button until updated"): when the version
   // step saw an update waiting, this card is here from the start and the install button below stays greyed until then.
-  const mustUp = installRefused(job) || !!ui.fwWaiting;
-  { const sc=staleInstall(job, 'reach', !!ui.fwWaiting); if(sc) body.append(sc); }
+  // BUILD 578 (the maintainer's Samsung run, 30 Nov 2026: "The firewall has to be updated first" with Update it now stayed up under
+  // "The update finished"): the update ran from here, so this step reads the firewall again before it decides. Nothing
+  // waiting: the card goes. A restart waiting: the card says so and offers the restart here, not "go back to the version step".
+  let fwNow=null;
   if(ui.fwFrom==='reach' && job && (job.kind==='firmware-update'||job.kind==='firmware-reboot'||job.kind==='firmware-check') && job.state==='done'){
-    let f=null; try{ f=await get('/api/firmware'); }catch(e){}
-    const uc=el('div',undefined,'card'); uc.append(el('h2','Updating the firewall')); firmwareActions(uc, f, job);
-    if(job.kind==='firmware-update') uc.append(el('p','When it is done, press the install button below again.','mut')); body.append(uc);
+    try{ fwNow=await get('/api/firmware'); }catch(e){}
+    if(fwNow && !fwNow.offline){ ui.fwWaiting = fwNow.state==='update' && !fwNow.needs_reboot; ui.fwInstalled = !!fwNow.needs_reboot; }
+  }
+  const mustUp = installRefused(job) || !!ui.fwWaiting || !!ui.fwInstalled;
+  if(!fwNow){ const sc=staleInstall(job, 'reach', !!ui.fwWaiting || !!ui.fwInstalled); if(sc) body.append(sc); }
+  if(fwNow!==null || (ui.fwFrom==='reach' && job && (job.kind==='firmware-update'||job.kind==='firmware-reboot'||job.kind==='firmware-check') && job.state==='done')){
+    const uc=el('div',undefined,'card'); uc.dataset.fwHere='1'; uc.append(el('h2','Updating the firewall')); firmwareActions(uc, fwNow, job);
+    if(fwNow && !fwNow.offline && !mustUp) uc.append(el('p','Up to date. Press the install button below again.','mut'));
+    body.append(uc);
   }
   let r; try{ r=await get('/api/reach/state'); }catch(e){
     const c=el('div',undefined,'card unsafe'); c.append(el('h2','Could not read this'), el('p',String(e.message||e),'mut')); body.append(c);
@@ -13546,7 +13962,7 @@ async function reachStep(body, st, job){
       vpnCard.append(el('p', hasDevice ? 'Devices so far: '+v.devices.map(d=>d.name).join(', ')+'.' : 'Now add your phone. The keys are made here, and the picture is shown once.', 'mut'));
       const nm=el('input'); nm.type='text'; nm.autocomplete='off'; nm.placeholder='A name for the device, like phone'; nm.value=ui.vpnDev||'phone'; nm.oninput=()=>{ ui.vpnDev=nm.value; };
       const add=el('button', hasDevice?'Add another device':'Add my phone and show the picture'); add.dataset.vpnDevice='1';
-      add.onclick=()=>act(add, async()=>{ ui.vpnPeer=await post('/api/vpn/device',{name:nm.value||'phone', host:dd.host||r.name||v.host_guess||'', full:false}); });
+      add.onclick=()=>act(add, async()=>{ ui.vpnPeer=await post('/api/vpn/device',{name:nm.value||'phone', host:dd.host||r.name||v.host_guess||'', full:true}); });   // full tunnel (the maintainer, 29 Oct 2026)
       const row=el('div',undefined,'btnrow'); row.append(nm, add); vpnCard.append(row);
       if(!v.can_device) vpnCard.append(el('p', v.why||'This firewall has no page for adding a device yet.','mut'));
     }
@@ -13929,6 +14345,9 @@ def make_handler(wizard: Wizard, port_getter: Callable[[], int]):
             "/api/verify": lambda: wizard.run_checks(),
             "/api/unguarded": lambda: wizard.unguarded(),
             "/api/firmware": lambda: wizard.firmware(),
+            "/api/needs": lambda: wizard.needs(),                          # BUILD 581: the one "needs you" list
+            "/api/needs/state": lambda: {"job": wizard.status().get("job"), "guard": wizard.status().get("guard"),
+                                         "passkey": route_state()["passkey"]},   # BUILD 581: what an act set going
             "/api/internet": lambda: wizard.internet_state(),
             "/api/control": lambda: wizard.control_state(),
             "/api/box/state": lambda: wizard.box_state(),
@@ -14041,6 +14460,7 @@ def make_handler(wizard: Wizard, port_getter: Callable[[], int]):
             "/api/manager/start": lambda d: wizard.manager_start(),
             "/api/happy/shields": lambda d: wizard.levels_set(4),          # BUILD 477: the setup's last step
             "/api/happy/finish": lambda d: wizard.happy_finish_start(),
+            "/api/needs/act": lambda d: wizard.needs_act(d),                # BUILD 581: one item, one action
             "/api/happy/ipv6": lambda d: wizard.ipv6_off_start(),
             "/api/happy/ssh": lambda d: wizard.ssh_fix_start({"action": "off"}),       # BUILD 480: the app's last part
             "/api/console/shell": lambda d: wizard.console_shell_start(),
@@ -14374,7 +14794,20 @@ def main(argv: list[str] | None = None, *, looker: Callable | None = None) -> in
             link = os.environ.get("HANBI_BOX_LINK", "")      # the feed that started this wizard: its own plugin
             url, _, tok = link.partition("#")
             if url.strip() and tok.strip():
-                wizard._save_box_link(url.strip(), tok.strip())
+                # 0.7.35 (the lab box, 28 Nov 2026): the feed is this very plugin, so its key is the right one by
+                # definition. It hands the pin over (HANBI_BOX_PIN) and that pin replaces whatever an earlier install
+                # left; without one, the wizard learns the key and replaces the old pin, instead of keeping it.
+                own_pin = os.environ.get("HANBI_BOX_PIN", "").strip()
+                if own_pin:
+                    from pazuzu_core import feed_pin
+                    from urllib.parse import urlparse as _up
+                    try:
+                        feed_pin.keep(url.strip(), own_pin, https_port=_up(url.strip()).port or 8787)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    wizard._remember("box_link", {"url": url.strip(), "token": tok.strip()})
+                else:
+                    wizard._save_box_link(url.strip(), tok.strip(), fresh=True)
         server = make_server(wizard, args.port)
     except (OSError, pk.PasskeyError) as exc:
         print(f"Could not start: {exc}")

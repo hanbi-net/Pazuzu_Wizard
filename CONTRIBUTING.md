@@ -2,7 +2,7 @@
 
 Beta 1 is a community collaboration. The wizard (`pazuzu_core`) and its manifests are open, and changes from outside
 are welcome, the same way results from your own hardware are welcome in
-[Hanbi_Hardware](https://github.com/ZachBovard/Hanbi_Hardware).
+[Hanbi_Hardware](https://github.com/hanbi-net/Hanbi_Hardware).
 
 ## What helps most
 

@@ -29,8 +29,8 @@ IOT_CLOUD = "iot_cloud"
 FORWARDS = "forwards"              # BUILD 430: the person's own port forwards still reach their boxes
 VPN_ACCESS = "vpn_access"
 TITLES = {VPN_ACCESS: "The VPN reaches the firewall and the internet (full tunnel)",
-          DNS_REDIRECTS: "Each isolated network's DNS is sent to the firewall",
-          NTP_REDIRECTS: "Each isolated network's time is asked of the firewall",
+          DNS_REDIRECTS: "Each network's DNS is sent to the firewall",
+          NTP_REDIRECTS: "Each network's time is asked of the firewall",
           IOT_CLOUD: "Smart devices reach their clouds, and only the internet",
           FORWARDS: "Your port forwards still reach their boxes from the internet",
           DNS_TLS: "The firewall's own lookups are encrypted (DNS over TLS)",
@@ -264,7 +264,7 @@ def redirects_verdict(services: Mapping[str, Any] | None):
         return None
     left = [str(z) for z in got["missing"]]
     if not left:
-        return ENFORCED, "each isolated network's DNS is sent to the firewall", []
+        return ENFORCED, "each network's DNS is sent to the firewall", []
     words = ", ".join(ZONE_WORDS.get(z, z) for z in left)
     return DRIFTED, "no DNS redirect on " + words, [
         "No DNS redirect on " + words + ". A device there with its own DNS server is cut off instead of getting the "
@@ -278,7 +278,7 @@ def ntp_verdict(services: Mapping[str, Any] | None):
     if not isinstance(got, Mapping) or not isinstance(got.get("missing"), list):
         return None
     if not got["missing"]:
-        return ENFORCED, "every isolated network's time comes from the firewall", []
+        return ENFORCED, "every network's time comes from the firewall", []
     from pazuzu_core.nat_audit import ZONE_WORDS
     words = ", ".join(ZONE_WORDS.get(z, z) for z in got["missing"])
     return DRIFTED, "no time redirect on " + words, [
@@ -293,6 +293,8 @@ def iot_cloud_verdict(services: Mapping[str, Any] | None):
     got = services.get("iot_cloud") if isinstance(services, Mapping) else None
     if not isinstance(got, Mapping) or "ports_missing" not in got:
         return None
+    if iot_cloud.unread(got):                              # BUILD 576: nothing found because nothing could be read
+        return UNVERIFIED, "doorbells and cameras could not be looked for (no DHCP leases and no box feed to read)", []
     if iot_cloud.done(got):
         return ENFORCED, "smart devices reach their clouds, internet only" + (
             f"; {len(got['cams'])} doorbell or camera recognised" if got.get("cams") else ""), []

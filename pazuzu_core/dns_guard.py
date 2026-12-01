@@ -2,7 +2,8 @@
 guarded write path as everything else (write_engine), only from "Finish getting to Happy".
 
 Two things:
-  - A DNS redirect on each isolated network (smart devices, guests, public servers, quarantine) that has a port:
+  - A DNS redirect on each network that has a port (the home network since BUILD 579; smart devices, guests, public
+    servers, quarantine before that):
     a device there that asks an outside server on port 53 is answered by the firewall instead, so it still gets
     filtered answers rather than being cut off by the baseline's block on outside DNS. The entry is the one proved on
     a production firewall (28 Oct 2026): Destination NAT on that port, TCP/UDP, IPv4, to any address on port 53,
@@ -30,7 +31,7 @@ DOT = {
 DEFAULT = "quad9"                    # the first choice on the setup page, and the one proved on a production firewall
 NO_DOT: dict = {}                   # a choice with no DNS over TLS (none now): nothing is added, the board says why
 FORWARDS = "/api/unbound/settings/search_dot?rowCount=-1&searchPhrase="     # *_dot: the forwards of type dot
-NAMES = {"iot": "IoT", "guest": "Guest", "dmz": "DMZ", "quarantine": "Quarantine"}
+NAMES = {"trusted": "Home", "iot": "IoT", "guest": "Guest", "dmz": "DMZ", "quarantine": "Quarantine"}
 PREFIX = "PZ-NAT-DNS"
 NTP_PREFIX = "PZ-NAT-NTP"           # BUILD 424: time asked of any outside server goes to the firewall too
 

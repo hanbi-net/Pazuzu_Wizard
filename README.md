@@ -7,7 +7,7 @@
 <p align="center">Sets up your OPNsense firewall, over the firewall's own API, and then keeps checking that it stayed set up.</p>
 
 <p align="center">
-  <a href="https://github.com/hanbi-net/Pazuzu_Wizard/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/hanbi-net/Pazuzu_Wizard?include_prereleases&label=beta%202&color=2f7d5a"></a>
+  <a href="https://github.com/hanbi-net/Pazuzu_Wizard/releases"><img alt="Release" src="https://img.shields.io/github/v/release/hanbi-net/Pazuzu_Wizard?include_prereleases&label=beta%202&color=2f7d5a"></a>
   <a href="LICENSE"><img alt="Licence" src="https://img.shields.io/badge/licence-Apache--2.0-blue"></a>
   <img alt="OPNsense" src="https://img.shields.io/badge/OPNsense-26.7%2B-orange">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776ab">
@@ -26,7 +26,7 @@ during the beta. [hanbi.net](https://hanbi.net) has all of them.
 
 | | |
 |---|---|
-| **The wizard** (this repository) | [Latest release](https://github.com/hanbi-net/Pazuzu_Wizard/releases/latest): `pazuzu_beta2_<build>.zip` and its SHA-256. Needs Python 3.11 or newer. |
+| **The wizard** (this repository) | [Releases](https://github.com/hanbi-net/Pazuzu_Wizard/releases): `pazuzu_beta2_<build>.zip` and its SHA-256. Needs Python 3.11 or newer. |
 | **Windows app** | [hanbi.net/download](https://hanbi.net/download/). It isn't signed yet, so Windows will warn you before it runs. |
 | **iPhone, Apple TV, Watch** | TestFlight, from [hanbi.net/iphone](https://hanbi.net/iphone/). |
 | **Android, Wear OS, Android TV** | Google Play testing, from [hanbi.net](https://hanbi.net). |

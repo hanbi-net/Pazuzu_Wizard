@@ -20,9 +20,22 @@
 
 **Beta 2 (build 584).** This repository is the open part: the setup wizard. The Pazuzu apps (iPhone, Apple TV and
 Watch, Android, Wear OS and TV, Windows) and the Hanbi plugin for the firewall are separate and closed; they are free
-during the beta. [hanbi.net](https://hanbi.net) has all of them.
+during the beta. [hanbi.net](https://hanbi.net) has all of them. It is a beta: it changes your firewall, and it does
+not make a firewall secure by itself.
 
-## Get it
+## 🧭 Start here
+
+Pick one row. The time is for that first step.
+
+| You have | Do this first | Time |
+|---|---|---|
+| OPNsense and a Windows PC | The [Windows app](https://hanbi.net/download/): open it, it finds the firewall | 2 min |
+| OPNsense and any device with Python | The [wizard zip](https://github.com/hanbi-net/Pazuzu_Wizard/releases): two commands, below | 5 min |
+| OPNsense and a phone | [iPhone](https://hanbi.net/iphone/) (TestFlight) or Android (Google Play testing, from [hanbi.net](https://hanbi.net)): set the box up from the phone | 5 min |
+| No OPNsense yet | [Getting OPNsense](docs/GETTING_OPNSENSE.md), then one of the rows above. [Choosing a box](https://hanbi.net/hardware/choosing/) if you are buying one | 30 min |
+| A box that Pazuzu got wrong | [Open an issue](https://github.com/hanbi-net/Pazuzu_Wizard/issues/new/choose) with the page and what it said | 5 min |
+
+## 📦 Get it
 
 | | |
 |---|---|
@@ -32,20 +45,32 @@ during the beta. [hanbi.net](https://hanbi.net) has all of them.
 | **Android, Wear OS, Android TV** | Google Play testing, from [hanbi.net](https://hanbi.net). |
 | **No OPNsense yet?** | [Getting OPNsense](docs/GETTING_OPNSENSE.md): download it, install it, or try it from a live disc. [Choosing a box](https://hanbi.net/hardware/choosing/) says what to look for. |
 
-## Run the wizard
+## ▶️ Run the wizard
 
-You need Python 3.11 or newer (python.org) and OPNsense 26.7 or newer. Once, in a Command Prompt or PowerShell:
+Two commands. You need Python 3.11 or newer (python.org) and OPNsense 26.7 or newer. The first is run once; the second
+from the extracted folder, every time:
 
     py -m pip install requests cryptography
-
-Then, from the extracted folder:
-
     py -m pazuzu_core.wizard_server
 
-It opens the setup in your browser. This is a beta: it changes your firewall, so save a backup of the firewall's
-configuration first and keep a way back in.
+It opens the setup in your browser and reads the firewall before it shows you anything. Save a backup of the
+firewall's configuration first and keep a way back in: it is a beta.
 
-## What it does
+## 🔍 What a check looks like
+
+Every setting on the board is one line, in one of three states. The line says what was found; its button says what
+to do.
+
+| The line says | It means | Do next |
+|---|---|---|
+| **Enforced** | The setting is as the baseline wants it, read from the firewall just now. | Nothing. |
+| **Drifted** — *the reason* | The setting moved from where Pazuzu set it; the reason is the rule or value it found, by name. | **Put back** (one passkey) when the plan covers it; the line opens its own page when the fix is a hand switch. |
+| **Can't check** | The firewall did not answer that read (an older OPNsense, a page it does not have, no plugin). | Read it again later; the line names what it could not read. |
+
+The number at the top is 100 less what needs you: 5 for each drifted setting, 3 for each newcomer, device knocking or
+update waiting. The same number on every screen.
+
+## ✅ What it does
 
 - **Sets the baseline.** DNS and time kept on the firewall, IPv6 off until you want it, the admin pages signed out
   after 15 idle minutes, the console menu behind a password, and a network each for smart devices, guests and
@@ -62,7 +87,7 @@ configuration first and keep a way back in.
   <img src="docs/img/box-screen.png" alt="A Hanbi box's own screen: services up, blocks, who is knocking (sample data)" width="820">
 </p>
 
-## Every screen you own
+## 🖥️ Every screen you own
 
 | iPhone | Android | Apple TV |
 |:--:|:--:|:--:|
@@ -74,23 +99,28 @@ configuration first and keep a way back in.
 
 Every picture here shows sample data and carries the Hanbi stamp.
 
-## How it works
+## 🔒 How it works
 
-The wizard runs on a device on your network and talks to the firewall over HTTPS with an API key you make for it.
-It reads first, shows you the plan, and writes only what you approve. Nothing is sent to Hanbi unless you press
-Send on a report. A copy run from this repository has no plugin and no manager, so a few choices do not show.
+**Reads first, writes only what you approve.** The wizard runs on a device on your network and talks to the firewall
+over HTTPS with an API key you make for it. It shows the plan before it changes anything, and takes the firewall's own
+backup first.
 
-## Where to find us
+**Nothing is sent to Hanbi unless you press Send on a report.** The privacy notice on hanbi.net says the same, in full.
+
+**A copy run from this repository has no plugin and no manager**, so a few choices do not show; the setup itself is
+the same.
+
+## 💬 Where to find us
 
 [hanbi.net](https://hanbi.net) · [r/hanbi_net](https://www.reddit.com/r/hanbi_net/) · [@hanbi@mastodon.social](https://mastodon.social/@hanbi) · [Bluesky](https://bsky.app/profile/hanbi.net) · `#hanbi` on Libera.Chat · feedback@hanbi.net
 
-## Taking part
+## 🤝 Taking part
 
 Fixes, firewalls the wizard got wrong, clearer words and plain reports are all welcome: [CONTRIBUTING.md](CONTRIBUTING.md)
 says how to propose a change and what happens to it. Results from your own hardware go in
 [Hanbi_Hardware](https://github.com/hanbi-net/Hanbi_Hardware). Questions: [r/hanbi_net](https://www.reddit.com/r/hanbi_net/).
 
-## Licence and credits
+## ⚖️ Licence and credits
 
 Licence: Apache-2.0 ([LICENSE](LICENSE), [NOTICE.md](NOTICE.md)). Credits: [docs/ATTRIBUTIONS.md](docs/ATTRIBUTIONS.md).
 Other people's licences: [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).

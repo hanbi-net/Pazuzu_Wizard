@@ -272,7 +272,9 @@ def install(session, base: str, name: str, say=print, timeout: float = 30,
     """Install one listed plugin and follow the firewall's progress."""
     names = _try_list(session, base, timeout)
     if names is not None and name not in names:
-        raise PluginError("The firewall does not list that plugin.")
+        raise PluginError(f"The firewall does not list {name}. The firewall reads its package list from the internet: on "
+                          "the firewall, System, Firmware, Check for updates, then try again here. A firewall whose "
+                          "management side has no route to the internet cannot install a plugin.")
     if names is None:
         say("The firewall's package list could not be read, so the firewall itself will say if it has this one.")
     before = _wait_idle(session, base, say, timeout, wait, poll, sleep)

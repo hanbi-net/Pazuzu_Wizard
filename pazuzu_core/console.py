@@ -706,6 +706,65 @@ class BoxLink:
             return None
         return got if isinstance(got, dict) and got.get("state") == "ok" else None
 
+    def split_dns_status(self) -> dict | None:
+        """BUILD 591 / plugin 0.7.44: the public names a host override answers, and the names in Pazuzu's Unbound file
+        that keeps their other records (MX, TXT) resolving. None when the plugin cannot say."""
+        if not self.url or not self.can("split_dns"):
+            return None
+        try:
+            got = self._fetch(self.url, self.token, "/split_dns")
+        except Exception:
+            return None
+        return got if isinstance(got, dict) and got.get("state") == "ok" else None
+
+    def split_dns(self, action: str) -> dict:
+        """Ask the plugin to bring its Unbound file in line with the overrides ("sync") or take it out ("undo")."""
+        if not self.url:
+            raise ValueError("not connected")
+        if action not in ("sync", "undo"):
+            raise ValueError("unknown action")
+        got = (self._poster or self._http_post)(self.url, self.token, "/split_dns", {"action": action})
+        return got if isinstance(got, dict) else {"ok": False, "error": "The plugin gave no answer."}
+
+    def monitor_status(self) -> dict | None:
+        """Plugin 0.7.44: is the page a trusted monitor reads (/monitor.json) switched on, and for how many devices.
+        None when the plugin cannot say."""
+        if not self.url or not self.can("monitor"):
+            return None
+        try:
+            got = self._fetch(self.url, self.token, "/monitor")
+        except Exception:
+            return None
+        return got if isinstance(got, dict) and got.get("state") == "ok" else None
+
+    def monitor_set(self, on: bool) -> dict:
+        """Switch the monitoring page on or off."""
+        if not self.url:
+            raise ValueError("not connected")
+        if not isinstance(on, bool):
+            raise ValueError("on or off")
+        got = (self._poster or self._http_post)(self.url, self.token, "/monitor", {"on": on})
+        return got if isinstance(got, dict) else {"ok": False, "error": "The plugin gave no answer."}
+
+    def watch_status(self) -> dict | None:
+        """Plugin 0.7.45: is Watch on (what a monitoring server at home sees, on the screens), and where it reads."""
+        if not self.url or not self.can("watch"):
+            return None
+        try:
+            got = self._fetch(self.url, self.token, "/watch")
+        except Exception:
+            return None
+        return got if isinstance(got, dict) and got.get("state") == "ok" else None
+
+    def watch_set(self, on: bool, host: str = "", path: str = "") -> dict:
+        """Switch Watch on, with the monitoring server's address and the file's path, or off."""
+        if not self.url:
+            raise ValueError("not connected")
+        if not isinstance(on, bool):
+            raise ValueError("on or off")
+        got = (self._poster or self._http_post)(self.url, self.token, "/watch", {"on": on, "host": str(host), "path": str(path)})
+        return got if isinstance(got, dict) else {"ok": False, "error": "The plugin gave no answer."}
+
     def ssh_status(self) -> dict | None:
         """The firewall's Secure Shell settings, read by the plugin. None when it cannot say."""
         if not self.url or not self.can("ssh"):
@@ -973,6 +1032,7 @@ class Source:
         self.actions = None             # the guarded switch-on, when started from the wizard
         self.lab = False                # lab box: the LAN lockout protection is the way in
         self.beta_locked = False        # BUILD 493: beta 1 shows the manager as coming (the setup sets this)
+        self.look_only = False          # BUILD 599: --look, a computer not linked to the plugin: reads, never changes
         self.trial_fn = None            # the live CD choice (nothing is kept after a restart)
         self._lock = threading.Lock()
         self._cache: tuple[float, dict[str, Any]] | None = None
@@ -1041,10 +1101,11 @@ class Source:
                               self._down_counts, ports_error=ports_error, gateways=gateways)
         state = build_state(inventory, aliases, source="live",
                             journal=self.journal, access=access,
-                            lab=self.lab, can_change=self.actions is not None,
+                            lab=self.lab, can_change=self.actions is not None and not self.look_only,
                             trial=bool(self.trial_fn and self.trial_fn()), settings=settings, services=services,
                             confirmed=self._confirmed())
         state["beta_locked"] = bool(self.beta_locked)
+        state["look_only"] = bool(self.look_only)
         self._cache = (now, state)
         return state
 

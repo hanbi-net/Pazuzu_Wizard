@@ -4,7 +4,7 @@ stop are cleared, and the next packet meets the rule.
 
 Which ones: for each of Pazuzu's block rules that is switched on, the traffic it names (direct DNS: UDP/TCP 53 and TCP
 853; QUIC: UDP 443) going anywhere but the firewall itself. Each state is read from the firewall's own state table
-(Firewall, Diagnostics, States) and dropped one by one; nothing else is touched.
+(Firewall, Diagnostics, States) and dropped, several at a time; nothing else is touched.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ QUERY = "/api/diagnostics/firewall/query_states"
 DROP = "/api/diagnostics/firewall/del_state/"
 RULES = "/api/firewall/filter/search_rule?rowCount=-1&searchPhrase=PZ-"
 MAX_DROP = 500
+PARALLEL = 8          # BUILD 604: states dropped at the same time
 
 # Pazuzu's block rules (by the id in their description) and the traffic each stops: (protocol, port).
 BLOCKS = {"PZ-DNS-010": (("udp", "53"), ("tcp", "53"), ("tcp", "853"))}
@@ -89,15 +90,21 @@ def clear(req: Callable[..., Any], own: Sequence[str]) -> dict:
         for sid in to_drop(rows or [], pairs, own):
             if sid not in ids:
                 ids.append(sid)
-    dropped = failed = 0
-    for sid in ids[:MAX_DROP]:
+    # BUILD 604 (a test box, 15 Dec 2026: "Switch on the blocking rules" sat at 0 of 1 for a minute while 298 states
+    # were dropped one request after another): several at a time, so a long list takes seconds, not a minute.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def drop(sid: str) -> bool:
         state, creator = sid.split("/")
         try:
             req("post", DROP + state + "/" + creator, json={})
-            dropped += 1
+            return True
         except Exception:
-            failed += 1
-    return {"pairs": pairs, "dropped": dropped, "failed": failed}
+            return False
+    with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
+        done = list(pool.map(drop, ids[:MAX_DROP]))
+    dropped = sum(1 for ok in done if ok)
+    return {"pairs": pairs, "dropped": dropped, "failed": len(done) - dropped}
 
 
 def words(got: dict) -> str:

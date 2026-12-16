@@ -15,6 +15,11 @@ So:
      address), put on a hardware-address list, IoT_cameras, with one rule letting UDP out to the internet from it.
      Never a maker prefix: Ring's 34:15:13 is Texas Instruments, the maker of its Wi-Fi chip, used by other gadgets too.
 A list or rule a person made by hand with the same name counts as there (they are often made by hand first).
+
+BUILD 595 (the maintainer, 7 Dec 2026, "4. agreed. Go": stock-allow the everyday ports): phones and computers on the home network
+get the everyday ports that are not web, internet only, without a tap each: Apple push 5223, Google push 5228, secure
+mail 993, and mail sending 465 and 587. A port list, Home_everyday_ports, and one rule from the home network. Never on
+the smart-devices network. On a live firewall, 5 Dec, an iPhone had tried 993 more than 4,500 times, blocked.
 """
 from __future__ import annotations
 
@@ -36,6 +41,10 @@ CAMERA_NAMES = (re.compile(r"^ring-[0-9a-f]{4,12}$", re.I),)             # Ring 
 # is on other gadgets too, so it stays out).
 CAMERA_PREFIXES = ("b0:09:da",)
 LEASES_PATH = "/api/kea/leases4/search?rowCount=-1"
+HOME_PORTS = (("993", "secure mail"), ("465", "mail sending"), ("587", "mail sending"), ("5223", "Apple push"),
+              ("5228", "Google push"))
+HOME_ALIAS = "Home_everyday_ports"
+RULE_HOME = "Pazuzu: everyday ports for phones and computers (internet only)"
 _MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 
 
@@ -63,6 +72,11 @@ def port_alias_values(ports: Iterable[str]) -> dict:
             "description": "Pazuzu: IoT cloud ports (" + ", ".join(w for _p, w in PORTS) + ")"}
 
 
+def home_alias_values(ports: Iterable[str]) -> dict:
+    return {"enabled": "1", "name": HOME_ALIAS, "type": "port", "content": "\n".join(ports),
+            "description": "Pazuzu: everyday ports for phones and computers (" + ", ".join(f"{p} {w}" for p, w in HOME_PORTS) + ")"}
+
+
 def cam_alias_values(macs: Iterable[str]) -> dict:
     return {"enabled": "1", "name": CAM_ALIAS, "type": "mac", "content": "\n".join(macs),
             "description": "Pazuzu: doorbells and cameras (recognised by name)"}
@@ -76,7 +90,10 @@ def rule_values(kind: str, iface: str, net: str = "") -> dict:
         return {**base, "protocol": "TCP", "source_net": net, "destination_port": ALIAS, "description": RULE_IOT}
     if kind == "app":
         return {**base, "protocol": "TCP", "source_net": net, "destination_port": "8883", "description": RULE_APP}
-    return {**base, "protocol": "UDP", "source_net": CAM_ALIAS, "description": RULE_CAM}
+    if kind == "home":
+        return {**base, "protocol": "TCP", "source_net": net, "destination_port": HOME_ALIAS, "description": RULE_HOME}
+    return {**base, "protocol": "UDP", "source_net": CAM_ALIAS, "destination_port": "PZ_udp_open",   # BUILD 612: not 53, 123, 443
+            "description": RULE_CAM}
 
 
 def _list(content: Any) -> list[str]:
@@ -114,15 +131,28 @@ def state(aliases: Any, rules: Any, cams: list[str], have_lan: bool) -> dict:
     in_alias = _list(alias.get("content")) if alias else []
     cam = by_name.get(CAM_ALIAS)
     in_cam = _list(cam.get("content")) if cam else []
-    wanted_rules = [("iot", RULE_IOT)] + ([("app", RULE_APP)] if have_lan else []) + ([("cam", RULE_CAM)] if cams else [])
+    home = by_name.get(HOME_ALIAS)
+    in_home = _list(home.get("content")) if home else []
+    wanted_rules = ([("iot", RULE_IOT)] + ([("app", RULE_APP), ("home", RULE_HOME)] if have_lan else [])
+                    + ([("cam", RULE_CAM)] if cams else []))
     missing_rules = [k for k, d in wanted_rules if d not in have_rules and not any(x in have_rules for x in SAME_AS.get(d, ()))]
     return {"ports_missing": [p for p, _w in PORTS if p not in in_alias], "alias": alias is not None,
             "alias_ports": in_alias, "rules_missing": missing_rules, "cams": cams,
-            "cams_missing": [m for m in cams if m not in in_cam], "cam_alias": cam is not None, "cam_macs": in_cam}
+            "cams_missing": [m for m in cams if m not in in_cam], "cam_alias": cam is not None, "cam_macs": in_cam,
+            "home_missing": [p for p, _w in HOME_PORTS if p not in in_home] if have_lan else [],
+            "home_alias": home is not None, "home_ports": in_home}
 
 
 def done(st: Mapping) -> bool:
-    return not (st.get("ports_missing") or st.get("rules_missing") or st.get("cams_missing"))
+    """The smart devices' part is all there (the box's "IoT cloud links" line). The home network's everyday ports are
+    their own question (home_done), so they never turn that line red."""
+    rules = [k for k in (st.get("rules_missing") or []) if k != "home"]
+    return not (st.get("ports_missing") or rules or st.get("cams_missing"))
+
+
+def home_done(st: Mapping) -> bool:
+    """BUILD 595: the everyday ports' list and rule are there (or there is no home network to give them to)."""
+    return not (st.get("home_missing") or "home" in (st.get("rules_missing") or []))
 
 
 def unread(st: Mapping) -> bool:
@@ -144,6 +174,9 @@ def findings(st: Mapping) -> list[str]:
     if st.get("cams_missing") or "cam" in (st.get("rules_missing") or []):
         out.append("A doorbell or camera cannot send live video (" + ", ".join(st.get("cams_missing") or st.get("cams") or [])
                    + ")")
+    if st.get("home_missing") or "home" in (st.get("rules_missing") or []):
+        out.append("Phones and computers on your home network cannot use push and mail: "
+                   + ", ".join(f"{p} ({w})" for p, w in HOME_PORTS))
     return [f + ". Finish getting to Happy (Normal) adds it, internet only, never your home networks" for f in out]
 
 
@@ -157,4 +190,7 @@ def lines(todo: Mapping) -> list[str]:
         out.append("Let the Govee app on your home network reach its cloud (MQTT 8883), internet only")
     if st.get("cams_missing") or "cam" in (st.get("rules_missing") or []):
         out.append("Let doorbells and cameras send live video (UDP), internet only: " + ", ".join(st.get("cams") or []))
+    if st.get("home_missing") or "home" in (st.get("rules_missing") or []):
+        out.append("Let phones and computers on your home network use push and mail, internet only: "
+                   + ", ".join(f"{p} ({w})" for p, w in HOME_PORTS))
     return out

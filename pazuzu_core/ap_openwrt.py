@@ -476,14 +476,25 @@ def dhcp_off(ip: str, password: str = "", post: Post | None = None, sleep=None, 
     say(f"Signing in to the access point at {address}.")
     session = _login(address, post, password)
     dh = _call(address, post, session, "uci", "get", {"config": "dhcp"}).get("values") or {}
-    lan = dh.get("lan") if isinstance(dh.get("lan"), dict) else None
-    if lan is None or str(lan.get("ignore") or "0") in ("1", "true"):
+    ops = _dhcp_off_ops(dh)
+    if not ops:
         return {"changed": False}
     say("Preparing: the access point stops handing out addresses on its main network.")
-    ops = [("set", {"config": "dhcp", "section": "lan", "values": {"ignore": "1"}})]
-    _stage_apply(address, post, session, ops,
-                 lambda n, d: str((d.get("lan") or {}).get("ignore") or "0") in ("1", "true"), sleep, clock, say)
+    _stage_apply(address, post, session, ops, lambda n, d: _dhcp_is_off(d), sleep, clock, say)
     return {"changed": True}
+
+
+def _dhcp_off_ops(dh: Any) -> list:
+    """What stops the access point handing out addresses on its main network ([] when it already does not)."""
+    lan = dh.get("lan") if isinstance(dh, dict) and isinstance(dh.get("lan"), dict) else None
+    if lan is None or str(lan.get("ignore") or "0") in ("1", "true"):
+        return []
+    return [("set", {"config": "dhcp", "section": "lan", "values": {"ignore": "1"}})]
+
+
+def _dhcp_is_off(dh: Any) -> bool:
+    d = dh if isinstance(dh, dict) else {}
+    return str((d.get("lan") or {}).get("ignore") or "0") in ("1", "true")
 
 
 def ipv6_off(ip: str, password: str = "", post: Post | None = None, sleep=None, clock=None,
@@ -500,6 +511,18 @@ def ipv6_off(ip: str, password: str = "", post: Post | None = None, sleep=None, 
     session = _login(address, post, password)
     net = _call(address, post, session, "uci", "get", {"config": "network"}).get("values") or {}
     dh = _call(address, post, session, "uci", "get", {"config": "dhcp"}).get("values") or {}
+    ops = _ipv6_off_ops(net, dh)
+    if not ops:
+        return {"changed": False}
+    say("Preparing: " + str(len(ops)) + " IPv6 setting(s) to switch off.")
+    _stage_apply(address, post, session, ops, lambda n, d: not _ipv6_state(n, d), sleep, clock, say)
+    return {"changed": True}
+
+
+def _ipv6_off_ops(net: Any, dh: Any) -> list:
+    """What switches IPv6 off on the access point ([] when it is off already)."""
+    net = net if isinstance(net, dict) else {}
+    dh = dh if isinstance(dh, dict) else {}
     ops: list = []
     if isinstance(net.get("globals"), dict) and net["globals"].get("ula_prefix"):
         ops.append(("delete", {"config": "network", "section": "globals", "option": "ula_prefix"}))
@@ -515,11 +538,7 @@ def ipv6_off(ip: str, password: str = "", post: Post | None = None, sleep=None, 
             if any(str(s.get(o) or "") not in ("", "disabled") for o in ("ra", "dhcpv6", "ndp")):
                 ops.append(("set", {"config": "dhcp", "section": name,
                                     "values": {"ra": "disabled", "dhcpv6": "disabled", "ndp": "disabled"}}))
-    if not ops:
-        return {"changed": False}
-    say("Preparing: " + str(len(ops)) + " IPv6 setting(s) to switch off.")
-    _stage_apply(address, post, session, ops, lambda n, d: not _ipv6_state(n, d), sleep, clock, say)
-    return {"changed": True}
+    return ops
 
 
 # ----------------------------------------------------------------- the one change
@@ -991,7 +1010,7 @@ ENCRYPTIONS = {"psk2": None, "sae-mixed": "1", "sae": "2"}    # BUILD 482: what 
 
 
 def add_networks(ip: str, specs: list, password: str = "", post: Post | None = None, sleep=None, clock=None,
-                 say: Callable[[str], None] | None = None) -> dict:
+                 say: Callable[[str], None] | None = None, ipv6_off: bool = False, dhcp_off: bool = False) -> dict:
     """Create Wi-Fi networks on the access point — the firewall's own zone SSIDs — each tagged onto its zone VLAN, so a
     device that joins one lands in that zone and rides its scrambled subnet. specs = [{"ssid", "passphrase", "tag",
     "radio"}]. Management is never among them: the caller leaves it out, so it is never broadcast. The untagged main
@@ -1007,7 +1026,11 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
       "isolate": True                 the devices on it cannot reach each other.
     Every network Pazuzu makes has WPS off. A radio a network is put on is switched on (a factory OpenWrt has its radios
     off) with the old 11b rates off, and an OPEN network the access point already had on that radio is switched off, so switching the radio on never
-    broadcasts an open Wi-Fi."""
+    broadcasts an open Wi-Fi.
+
+    BUILD 609+1 (the prototype, 16 Dec 2026: "over a minute for the AP?"): `ipv6_off` and `dhcp_off` go into the same
+    change, so the access point restarts once for all of it instead of once for each (three applies, each with its own
+    restart and confirm, took over a minute). The result says which of them changed anything."""
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     say = say or (lambda _t: None)
     address = private_address(ip)
@@ -1021,6 +1044,10 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
     say("Reading its network and Wi-Fi settings.")
     network = _call(address, post, session, "uci", "get", {"config": "network"}).get("values")
     wireless = _call(address, post, session, "uci", "get", {"config": "wireless"}).get("values") or {}
+    dhcp0 = (_call(address, post, session, "uci", "get", {"config": "dhcp"}).get("values") or {}) if (ipv6_off or dhcp_off) else {}
+    v6_ops = _ipv6_off_ops(network, dhcp0) if ipv6_off else []
+    dh_ops = _dhcp_off_ops(dhcp0) if dhcp_off else []
+    extra_ops = v6_ops + dh_ops
     bname, ports, ours = _plain_bridge(network)
     radios = {str(k) for k, s in wireless.items() if isinstance(s, dict) and s.get(".type") == "wifi-device"}
     if not radios:
@@ -1100,9 +1127,14 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
             _call(address, post, session, "uci", "add", {"config": "wireless", "type": "wifi-iface", "name": name,
                                                           "values": values})
             made.append({"section": name, "ssid": c["ssid"], "tag": c["tag"], "radio": c["radio"]})
+        for method, args in extra_ops:                    # IPv6 off and handing out off, in this same change
+            st, _ = _status(address, post, session, "uci", method, args)
+            if st not in (0, 4):
+                raise ApError("It would not take the IPv6 or address settings. Nothing was changed.")
         say("Preparing: " + ", ".join(f"“{m['ssid']}” " + ("on the main network" if m["tag"] is None else f"on VLAN {m['tag']}")
                                       + f" ({m['radio']})" for m in made)
-            + f"; the main network stays on {bname} untagged, so the access point stays reachable there for admin.")
+            + f"; the main network stays on {bname} untagged, so the access point stays reachable there for admin"
+            + ("; IPv6 off" if v6_ops else "") + ("; it stops handing out addresses" if dh_ops else "") + ".")
         say(f"Applying, with its own {APPLY_TIMEOUT}-second safety timer. Its Wi-Fi restarts now.")
         st, _ = _status(address, post, session, "uci", "apply", {"timeout": APPLY_TIMEOUT, "rollback": True})
         if st == DENIED:
@@ -1112,7 +1144,7 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
         staged = False
     except Exception as exc:
         if staged:
-            for cfg in ("network", "wireless"):
+            for cfg in ("network", "wireless", "dhcp"):
                 try:
                     _status(address, post, session, "uci", "revert", {"config": cfg})
                 except Exception:
@@ -1135,6 +1167,9 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
                               and _as_list((wl.get(m["section"]) or {}).get("network"))
                               == ["lan" if m["tag"] is None else PZ_IFACE.format(tag=m["tag"])]
                               for m in made))
+                if ok and extra_ops:
+                    dh = _call(address, post, session, "uci", "get", {"config": "dhcp"}).get("values") or {}
+                    ok = (not ipv6_off or not _ipv6_state(net, dh)) and (not dhcp_off or _dhcp_is_off(dh))
                 if not ok:
                     raise _Mismatch()
                 checked = True
@@ -1143,7 +1178,8 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
             if st == 0:
                 say("Confirmed.")
                 leases = after_made(address, post, session, bname, sorted(tags), sleep, clock, say)
-                return {"made": made, "tags": sorted(tags), "bridge": bname, "ports": ports, "leases": leases}
+                return {"made": made, "tags": sorted(tags), "bridge": bname, "ports": ports, "leases": leases,
+                        "ipv6_off": bool(v6_ops), "dhcp_off": bool(dh_ops)}
             if st == NO_DATA:
                 raise ApError("The access point had already put the old settings back (the change was not confirmed in time).")
         except _Mismatch:

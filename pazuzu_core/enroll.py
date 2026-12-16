@@ -198,12 +198,15 @@ def _offered_privileges(s, base_url: str, timeout: float = 10):
     return set(priv) if isinstance(priv, dict) and priv else None
 
 
+# The old rules page's own permission. OPNsense 26.7.11 no longer lists it (the rules live behind page-filter-api,
+# which every account here carries), and a firewall refuses the whole user for a name it does not list.
+LEGACY_PERMISSIONS = ("page-firewall-rules",)
 # The names that are left off, not refused, when a firewall does not list them (older or newer versions differ).
-TRIMMABLE = WRITE_EXTRA_PERMISSIONS + SERVICE_PERMISSIONS + DATA_PERMISSIONS
+TRIMMABLE = LEGACY_PERMISSIONS + WRITE_EXTRA_PERMISSIONS + SERVICE_PERMISSIONS + DATA_PERMISSIONS
 
 
 def trim_write_extras(role: Role, offered) -> tuple[Role, list[str]]:
-    """Firewalls differ in the pages they list. The edit pages, the service pages and the data pages are left off when
+    """Firewalls differ in the pages they list. The old rules page, the edit pages, the service pages and the data pages are left off when
     this firewall does not list them (only for the read and write accounts; the installer's page-all is never trimmed).
     The base pages and the read-only guard are never trimmed: a missing one is shown as the firewall's refusal."""
     if offered is None or role.name not in (USER_NAME, WRITE_USER_NAME):

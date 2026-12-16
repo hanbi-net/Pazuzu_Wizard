@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
-from pazuzu_core import nat_audit
+from pazuzu_core import kids_net, nat_audit
 
 DOT = {
     "quad9": (("9.9.9.9", "dns.quad9.net"), ("149.112.112.112", "dns.quad9.net")),
@@ -105,6 +105,62 @@ def redirect_plan(rows: list, zones: Mapping[str, Mapping], where: Mapping[str, 
     return gone, plan, notes
 
 
+# BUILD 587 (2 Dec 2026): a live firewall's home DNS redirect caught a lab firewall's own resolver (it asks the root servers from
+# the home network, and a redirect answers "REFUSED" to a query with recursion off), so every redirect leaves out one
+# host list, PZ_resolves_itself: the devices that resolve names for themselves. It starts with 127.0.0.1 (never a
+# source on an inside port, so the list is harmless until a device is put on it).
+RESOLVES_ITSELF = "PZ_resolves_itself"
+SEED = "127.0.0.1"
+EXCEPTION = {"source.network": RESOLVES_ITSELF, "source.not": "1"}
+GET_RULE = "/api/firewall/d_nat/get_rule/"
+
+
+def alias_values(members: list[str]) -> dict:
+    return {"enabled": "1", "name": RESOLVES_ITSELF, "type": "host", "content": "\n".join(members or [SEED]),
+            "description": "Pazuzu: devices that resolve names for themselves (a second firewall, a filter box). "
+                           "They are left out of the DNS and time redirects."}
+
+
+def members_in(content: Any) -> list[str]:
+    return [m for m in str(content or "").replace(",", "\n").split("\n") if m.strip()]
+
+
+def _has_exception(form: Mapping) -> bool | None:
+    """True with the exception, False without, None when this firewall's form has no source field (nothing to fix)."""
+    from pazuzu_core import write_engine as we
+    src = form.get("source") if isinstance(form, Mapping) else None
+    if not isinstance(src, Mapping) or "network" not in src:
+        return None
+    return we._value_of(src.get("network")) == RESOLVES_ITSELF and we._value_of(src.get("not")) in ("1", "true", "True")
+
+
+def plain(values: Mapping) -> dict:
+    """The same redirect without the exception (a form with no source field)."""
+    return {k: v for k, v in values.items() if k not in EXCEPTION}
+
+
+def redirect_fixes(rows: list, getter: Callable[[str], Any]) -> list:
+    """The switched-on redirects of Pazuzu's own (PZ-NAT-DNS, PZ-NAT-NTP) that still catch every device, each read in
+    full first (the list page does not show a rule's source): [{"uuid", "name", "kind"}]. Reads only."""
+    out = []
+    for row in rows or []:
+        if not isinstance(row, Mapping):
+            continue
+        e = nat_audit.entry(row)
+        uuid = str(row.get("uuid") or "")
+        if not e["on"] or not uuid or not (e["name"].startswith(PREFIX) or e["name"].startswith(NTP_PREFIX)):
+            continue
+        if e["name"].startswith(kids_net.NAT_PREFIX):          # BUILD 589: KidsNet's redirect goes to a filter service
+            continue                                           # outside, not to the firewall; it is left as it is
+        body = getter(GET_RULE + uuid)
+        if not isinstance(body, Mapping) or len(body) != 1:
+            continue
+        (_wrapper, form), = body.items()
+        if _has_exception(form) is False:
+            out.append({"uuid": uuid, "name": e["name"], "kind": "ntp" if e["name"].startswith(NTP_PREFIX) else "dns"})
+    return out
+
+
 def box_dot(status: Any) -> bool | None:
     """The plugin's own reading of DNS over TLS (it reads the firewall's config.xml, proven on a production firewall):
     its critical row "Encrypted DNS upstream". None when the plugin did not say."""
@@ -128,6 +184,10 @@ def read(getter: Callable[[str], Any], zones: Mapping[str, Mapping], choice: str
         out["redirects"] = {"missing": gone, "plan": plan, "notes": notes}
         gone, plan, notes = redirect_plan(rows, z, where, "ntp")
         out["ntp_redirects"] = {"missing": gone, "plan": plan, "notes": notes}
+        try:
+            out["redirects"]["fix"] = redirect_fixes(rows, getter)        # BUILD 587: older redirects get the exception
+        except Exception:  # noqa: BLE001 - a rule that could not be read in full is left as it is
+            out["redirects"]["fix"] = []
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -149,10 +209,10 @@ def redirect_values(p: Mapping) -> dict:
     """The fields of one redirect, as write_engine's dnat_rule takes them. A time redirect is the same shape, on UDP 123
     (Govee lights on an IoT network asked Alibaba's and Google's time servers ~3,500 times each)."""
     if p.get("kind") == "ntp":
-        return {"disabled": "0", "interface": p["interface"], "ipprotocol": "inet", "protocol": "udp",
+        return {"disabled": "0", "interface": p["interface"], "ipprotocol": "inet", "protocol": "udp", **EXCEPTION,
                 "destination.network": "any", "destination.port": "123", "target": p["target"], "local-port": "123",
                 "descr": f"{NTP_PREFIX} {NAMES.get(p['zone'], p['zone'])} to firewall"}
-    return {"disabled": "0", "interface": p["interface"], "ipprotocol": "inet", "protocol": "tcp/udp",
+    return {"disabled": "0", "interface": p["interface"], "ipprotocol": "inet", "protocol": "tcp/udp", **EXCEPTION,
             "destination.network": "any", "destination.port": "53", "target": p["target"], "local-port": "53",
             "descr": f"{PREFIX} {NAMES.get(p['zone'], p['zone'])} to firewall"}
 
@@ -171,7 +231,10 @@ def lines(todo: Mapping) -> list[str]:
     """What the passkey screen says for these two."""
     out = []
     for p in todo.get("dnat") or []:
-        out.append(f"{nat_audit.ZONE_WORDS.get(p['zone'], p['zone'])}: send {_what(p)} to the firewall ({p['target']})")
+        out.append(f"{nat_audit.ZONE_WORDS.get(p['zone'], p['zone'])}: send {_what(p)} to the firewall ({p['target']}), "
+                   f"except from a device on the {RESOLVES_ITSELF} list")
+    if todo.get("dnat_fix"):
+        out.append(f"Leave the {RESOLVES_ITSELF} list out of the redirects already made ({len(todo['dnat_fix'])})")
     if todo.get("dot") or todo.get("dot_enable"):
         out.append("Encrypt the firewall's own lookups (DNS over TLS)"
                    + (" to " + ", ".join(x for x, _v in todo["dot"]) if todo.get("dot") else ""))
@@ -187,9 +250,43 @@ def apply(engine, todo: Mapping) -> tuple[list, list[str]]:
     outs: list = []
     said: list[str] = []
     yes = lambda _d, _l: True                                # noqa: E731 - approved above, with the rest
+    excepted = False                                             # the list is there, so a redirect may leave it out
+    if todo.get("dnat") or todo.get("dnat_fix"):
+        try:
+            if engine.exists("resolve_alias", RESOLVES_ITSELF):
+                excepted = True
+            else:                                                # BUILD 587: the list the redirects leave out
+                outs += engine.apply_many([engine.build("resolve_alias", alias_values([]))], yes)
+                excepted = True
+        except we.WriteError as exc:
+            said.append(f"The {RESOLVES_ITSELF} list was not made, so the redirects catch every device: {exc}")
+    if todo.get("dnat_fix") and excepted:
+        plans, done, left = [], [], []
+        for f in todo["dnat_fix"]:                             # BUILD 589: one refused fix no longer stops the others
+            try:
+                plans.append(engine.change("dnat_rule", f["uuid"], dict(EXCEPTION), "Leave the list out of"))
+                done.append(f["name"])
+            except we.WriteError as exc:
+                left.append(f"{f['name']} ({exc})")
+        if plans:
+            try:
+                outs += engine.apply_many(plans, yes)
+                said.append(f"The redirects already there now leave out the {RESOLVES_ITSELF} list ({', '.join(done)}).")
+            except we.WriteError as exc:
+                said.append(f"The redirects already there were not changed: {exc}")
+        for line in left:
+            said.append(f"Left as it is: {line}")
     if todo.get("dnat"):
         try:
-            got = engine.apply_many([engine.build("dnat_rule", redirect_values(p)) for p in todo["dnat"]], yes)
+            values = [redirect_values(p) if excepted else plain(redirect_values(p)) for p in todo["dnat"]]
+            try:
+                plans = [engine.build("dnat_rule", v) for v in values]
+            except we.WriteError as exc:
+                if "source.network" not in str(exc) or not excepted:
+                    raise
+                plans = [engine.build("dnat_rule", plain(v)) for v in values]     # a form with no source field
+                said.append("This firewall's redirect form has no source field, so the redirects catch every device.")
+            got = engine.apply_many(plans, yes)
             outs += got
             for p, o in zip(todo["dnat"], got):
                 said.append(f"{nat_audit.ZONE_WORDS.get(p['zone'], p['zone'])}: {_what(p)[0].upper() + _what(p)[1:]} now "

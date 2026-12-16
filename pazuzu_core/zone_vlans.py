@@ -297,7 +297,8 @@ class ZoneVlans(Hotspot):
         return out
 
     def plan(self, zones: Sequence[str], trusted_device: str, ports: dict | None = None,
-             in_use: Sequence[str] = (), wifi: dict | None = None, dhcp: str | None = None) -> Plan:  # type: ignore[override]
+             in_use: Sequence[str] = (), wifi: dict | None = None, dhcp: str | None = None,
+             hold: Sequence[dict] = ()) -> Plan:  # type: ignore[override]
         """`zones` get a VLAN each; `ports` ({zone: device}) get that spare port, given a place on the firewall; `wifi`
         ({zone: {"card", "ssid", "passphrase"}}) get a Wi-Fi network of their own on that card, then a port for it.
         `dhcp` (BUILD 499, the maintainer: "ask each time", "guide them to the kea though"): on a firewall where dnsmasq hands
@@ -338,7 +339,7 @@ class ZoneVlans(Hotspot):
         addrs = plan_addresses(order, avoid=self.networks() + [n for n, _u in self.kea_subnets()], rng=self.rng).by_zone()
         rows = self._ports()
         kea = self.kea_on()
-        move = (self.kea_takeover(rows) if not kea and dhcp != "dnsmasq" and self.dnsmasq_on() and self.kea_readable()
+        move = (self.kea_takeover(rows, hold) if not kea and dhcp != "dnsmasq" and self.dnsmasq_on() and self.kea_readable()
                 else None)
         if move is not None:
             kea = True
@@ -650,7 +651,7 @@ class ZoneVlans(Hotspot):
         except we.WriteError:
             return False
 
-    def kea_takeover(self, rows: Sequence[dict]) -> tuple[list[str], list[Step], list[str]]:
+    def kea_takeover(self, rows: Sequence[dict], hold: Sequence[dict] = ()) -> tuple[list[str], list[Step], list[str]]:
         """Move the address handout from dnsmasq to Kea: (lines, steps, networks moved). Each dnsmasq range becomes a Kea
         subnet on the same network with the same pool (the firewall as router and name server); fixed addresses with a
         hardware address come along as Kea reservations; then dnsmasq's ranges are taken off (dnsmasq itself stays, for
@@ -712,6 +713,21 @@ class ZoneVlans(Hotspot):
                              "descr": str(h.get("descr") or "")[:200]})
             elif ip:
                 notes.append(f"The fixed address {ip} stays with dnsmasq (it has no hardware address to carry over)")
+        # BUILD 609 (the prototype, 16 Dec 2026: a factory OpenWrt access point being set up in the same press restarted its
+        # network after dnsmasq let go, took a new address from Kea (.112 became .101), stopped answering at the old one and
+        # put its old settings back after 90 s): a device that must keep its address through the move (`hold`, the access
+        # point) gets a Kea reservation for the address it has, in the same steps as the fixed addresses.
+        held = []
+        for h in hold or ():
+            ip, hw = str((h or {}).get("ip") or "").strip(), str((h or {}).get("hw") or "").strip().lower().replace("-", ":")
+            if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip) or not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", hw):
+                continue
+            m = next((x for x in moves if ipaddress.ip_address(ip) in ipaddress.ip_network(x["network"])), None)
+            if not m or ip in known_ip or hw in known_hw or any(k["ip"] == ip or k["hw"] == hw for k in keep):
+                continue
+            keep.append({"ip": ip, "hw": hw, "name": _host_label((h or {}).get("name") or "access-point"), "move": m,
+                         "descr": "kept for the access point by Pazuzu"})
+            held.append(ip)
         lines.append("Move the address handout from dnsmasq to Kea, OPNsense's newer DHCP server. Devices keep the address "
                      "they have")
         for x in moves:
@@ -724,6 +740,8 @@ class ZoneVlans(Hotspot):
                          f"dnsmasq did, with the firewall ({x['ip']}) as router and name server")
         if keep:
             lines.append(f"{len(keep)} fixed address(es) come along to Kea")
+        for ip in held:
+            lines.append(f"The access point at {ip} keeps that address: Kea reserves it for it")
         lines += notes
         steps = [Step("dnsmasq-ranges-off", lambda: self._ranges_off([u for x in moves for u in x["uuids"]]))]
         steps += [Step("dhcp", lambda f=x: (self._use_kea(f) if f.get("existing_uuid") else self._do_kea(f))) for x in moves]

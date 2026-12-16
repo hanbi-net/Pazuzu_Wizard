@@ -106,8 +106,8 @@ def _ports(value: Any, aliases: Mapping[str, Any]):
     for token in tokens:
         if token.isdigit():
             ports.add(int(token))
-        elif re.fullmatch(r"\d+-\d+", token):
-            low, high = (int(p) for p in token.split("-"))
+        elif re.fullmatch(r"\d+[-:]\d+", token):          # BUILD 612: the firewall's own port lists write ranges as 1:52
+            low, high = (int(p) for p in re.split(r"[-:]", token))
             if low > high or high - low > 65535:
                 return None
             ports.update({p for p in (53, 123, 443, 853) if low <= p <= high})

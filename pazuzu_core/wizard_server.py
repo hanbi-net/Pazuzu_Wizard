@@ -107,6 +107,31 @@ RIDE_OUT_READ_SECONDS = 60.0        # but a read that is only waiting on ANOTHER
 _who = threading.local()      # set on threads that run a job
 GRACE_SECONDS = 120      # a passkey touch also covers guarded rule changes for this long
 MANAGER_UNLOCK_SECONDS = 15 * 60   # one touch when the manager opens covers its changes while it is in use (idle limit)
+# BUILD 598 (the maintainer, 7 Dec 2026: "1 yes", what changed on Home): what a finished job is called on the Home's "What
+# changed" line. Jobs that only read or ask (not here) are not changes and are not listed.
+CHANGE_WORDS = {
+    "happy-finish": "Baseline settings put back", "pause": "Blocking paused for 15 seconds", "shield": "Blocking paused",
+    "quarantine": "A device quarantined or let out", "write-block-allow": "A blocked device allowed", "promote-port": "An allow made lasting",
+    "dns-allow": "A name let through the block lists", "firmware-update": "The firewall updated", "firmware-reboot": "The firewall restarted",
+    "ipv6-off": "IPv6 turned off", "time-service": "The time service started", "rules-tidy": "Extra rule copies tidied",
+    "rule-off": "A rule switched off", "rule-ipv4": "A rule made IPv4 only", "country-ipv4": "The country block's rules made IPv4 only",
+    "write-country-block": "The country block changed", "country-narrow": "The country block narrowed", "geoip-set": "The country ranges set up",
+    "write-kids-net": "KidsNet changed", "write-hotspot": "The hotspot backup changed", "wifi-backdoor": "The Wi-Fi back door changed",
+    "write-report": "The daily report changed", "write-split-dns": "Inside names changed", "write-forward-name": "A forward's name changed",
+    "write-zone-dhcp": "A network's DHCP changed", "write-zone-vlans": "A network's VLAN changed", "write-undo": "A change undone",
+    "plugin-install": "A plugin installed", "box-root-install": "The Hanbi plugin put on", "ddns-install": "The name plugin installed",
+    "zenarmor-start": "Zenarmor started", "ssh-fix": "Secure Shell tightened", "write-cert": "A certificate changed", "cert-install": "A certificate installed",
+    "gui-cert": "The admin page's certificate changed", "write-root-password": "The root password changed", "write-root-off": "Root sign-in switched off",
+    "write-otp-server": "Two-step sign-in set up", "write-otp-switch": "Two-step sign-in switched", "write-admin-finish": "Admin settings finished",
+    "write-time-zone": "The time zone changed", "write-usb-backup": "The USB backup changed", "apply-rules": "Pazuzu's rules put on the firewall",
+    "ap-fix": "An access point fixed", "ap-join": "An access point joined", "ap-join-network": "An access point joined a network",
+    "ap-passphrase": "A Wi-Fi passphrase changed", "ap-revert": "An access point put back", "ap-vlans": "An access point's networks changed",
+    "trusted_monitor": "A trusted monitor changed", "monitor_page": "The monitoring page switched", "watch": "Watch changed",
+    "resolve_itself": "A device's own DNS changed", "shield-levels": "Packet inspection or the lists switched",
+    "keep-on-purpose": "A setting kept on purpose", "keep-taken-back": "A kept setting counts again",
+    "newcomer-mine": "A newcomer marked as yours",
+}
+READS_ONLY_KINDS = ("manager-unlock",)   # BUILD 597: jobs that write nothing to the firewall keep the read cache
 SLIDER_KIND = "shield-levels"      # the slider: always its own touch
 PHONE_LABEL = "your phone (signed in with its passkey)"   # 0.6.53: the wizard run on the box for the Pazuzu app
 PAUSE_COOLDOWN = 60      # seconds that must pass between two pauses that need no passkey
@@ -558,6 +583,7 @@ class Wizard:
         self._lan_skip: set = set()          # tests the person chose to skip (never keep a change alone)
         self._names: dict = {}
         self._manager_url = None
+        self.look = False                     # BUILD 599: the testing switch --look (a computer not linked to the plugin)
         self.keys_state = "unknown"           # unknown / ok / stale / unreachable / none (set by check_keys)
         # The first screen's choice is kept, so a restart of this program does not turn a test firewall back into one
         # that asks for a passkey nobody registered.
@@ -856,8 +882,10 @@ class Wizard:
             # BUILD 468: the manager needs the firewall sign-in (Pazuzu's look-only account) and the plugin answering;
             # opened before them it asked for the box's address and token by hand (lab, 3 Nov 2026)
             "manager_ready": bool(self.phone or (self._key_file(en.READ).exists() and self.keys_state != "stale"
-                                                 and getattr(getattr(getattr(self, "_acts", None), "source", None),
-                                                             "box", None) is not None and self._acts.source.box.url)),
+                                                 and (self._look_only() or (
+                                                     getattr(getattr(getattr(self, "_acts", None), "source", None),
+                                                             "box", None) is not None and self._acts.source.box.url)))),
+            "manager_look": self._look_only(),     # BUILD 599: the manager opens to look only (testing)
             "manager_open": self._manager_open(),  # BUILD 493: beta 1 is the setup; the manager opens in test mode only
             "plugin_offered": self._plugin_offered(),   # BUILD 513: beta 1 has no plugin; its steps are not shown
             "setup_id": self._setup_id(),
@@ -1453,7 +1481,12 @@ class Wizard:
                 self.telemetry_problem(kind, _plain(exc))
             finally:
                 job.pop("sink", None)
-                self._read_cache_clear()                 # a job may have written: the next read sees the firewall, not the cache
+                # a job may have written: the next read sees the firewall, not the cache. BUILD 597 (the maintainer, 7 Dec 2026: "sign
+                # in with passkey to screenshot 12 seconds"): signing in writes nothing to the firewall, and clearing the
+                # cache for it made the page read every setting again before it showed.
+                if kind not in READS_ONLY_KINDS:
+                    self._read_cache_clear()
+                self._change_note(kind, final.get("state"), origin)
                 # BUILD 489: the lock goes first, then the job says it has finished, so whoever sees "done" or "failed"
                 # can start the next one at once. It said so first, and a next job started on seeing it was turned away
                 # with "Something is already running" now and then (found 10 Nov 2026 by a test that chains two).
@@ -1526,6 +1559,11 @@ class Wizard:
                 self._probe = None
                 self._sync_accounts()
             self.stamp_keys(just_made=True)          # these keys belong to this firewall from now on
+            if role is en.READ:
+                # BUILD 608 (the maintainer, the prototype reset, 16 Dec 2026: "we know the default password - why make the user
+                # interact?"): kept for this visit only, never written down: the sign-in was made again here, and whether
+                # it took the factory password. The plugin card uses both (box_state, box_root_install).
+                self._signin_now = {"factory": bool(use_default)}
             if role is en.READ or self.keys_state == "none":
                 # The firewall has just taken these keys. Without this, a first sign-in on a clean key folder left the
                 # state at "none" for the whole session, and the saved admin, root and VPN choices were hidden.
@@ -1600,6 +1638,13 @@ class Wizard:
         except Exception:  # noqa: BLE001
             pin = None
         return hashlib.sha256(str(pin).encode()).hexdigest()[:12] if pin else ""
+
+    def _look_only(self) -> bool:
+        """BUILD 599 (the maintainer, 9 Dec 2026: "go but as a testing feature for now", the main PC down and the laptop's manager
+        button grey): with --look, a computer that is not linked to the firewall's plugin opens the manager to look
+        only. It reads over the firewall's own API with Pazuzu's look-only sign-in; it changes nothing, so it never
+        needs the plugin's link, which would put this computer's plugin on the firewall in place of the one aboard."""
+        return bool(getattr(self, "look", False))
 
     def _manager_open(self) -> bool:
         """BUILD 493 (the maintainer, 10 Nov 2026: the manager is "greyed for all unless in test mode (for me)"; it is the paid part,
@@ -1771,8 +1816,11 @@ class Wizard:
                            confirmed_fn=self.confirmed_controls)
         source.lab = bool(self.lab_lifeline)
         source.beta_locked = not self._manager_open()      # BUILD 493: the manager's window says it comes in beta 2
+        source.look_only = self._look_only()               # BUILD 599: looks, never changes (--look)
         source.api_feed = self._api_feed()
         source.trial_fn = lambda: self.trial
+        source.snapshot_path = self.key_dir / "manager_last_read.json"     # BUILD 612: shown at once next time it opens
+        source.snapshot_key = self.base_url.rstrip("/")
         acts = ManagerActions(self)
         acts.source = source
         source.actions = acts
@@ -1871,6 +1919,12 @@ class Wizard:
 
     def box_root_install(self, d) -> dict:
         password = (d or {}).get("password") if isinstance(d, dict) else None
+        if isinstance(d, dict) and d.get("use_default") is True:
+            # BUILD 608: only when this visit's sign-in worked with it; it is never kept past this call
+            if not (getattr(self, "_signin_now", None) or {}).get("factory"):
+                raise WizardError("Type the firewall's root password.")
+            password = FACTORY_PASSWORD
+        factory = password == FACTORY_PASSWORD and isinstance(d, dict) and d.get("use_default") is True
         if not isinstance(password, str) or not password:
             raise WizardError("Type the firewall's root password.")
         if not self._root_install_ready():
@@ -1896,6 +1950,8 @@ class Wizard:
             try:
                 got = root_install.install(self.base_url, password, offer.command(), session, known=known)
             except root_install.RootInstallError as exc:
+                if factory and "root password" in str(exc):    # BUILD 608: changed since the sign-in: ask for it
+                    raise WizardError("Root's password is no longer the factory one, so type it below.")
                 raise WizardError(str(exc))
             finally:
                 session.close()
@@ -1942,12 +1998,32 @@ class Wizard:
         self._aboard_kept = (now, out)
         return out
 
+    def _known_silent(self) -> bool:
+        """BUILD 600 (a beta box, 15 Dec 2026: the feed had stopped and this page offered it a fresh install, which clears the
+        passkeys, the feed's key and its log). This device kept the plugin's key pin for this firewall's address: the
+        plugin was on it and answered here before, so a silent feed is a stopped feed, not a missing plugin."""
+        try:
+            from pazuzu_core import box_install as _bi
+            from pazuzu_core import feed_pin
+            host, _port = base_host_port(self.base_url)
+            return bool(host) and bool(feed_pin.pin_for(f"http://{host}:{_bi.FEED_PORT}"))
+        except Exception:  # noqa: BLE001
+            return False
+
     def box_state(self) -> dict:
         out = self._box_state()
         if not out.get("connected") and not self.phone and plugin_present():
             seen = self._aboard()
             if seen:
                 out["aboard"] = seen
+            elif self._known_silent():
+                out["known_silent"] = True
+                sn = getattr(self, "_signin_now", None)
+                if isinstance(sn, dict):
+                    # BUILD 608: a plugin this device spoke to before, and the sign-in had to be made again: the firewall
+                    # forgot Pazuzu's users, so it was reset or reinstalled. Nothing is left to start: put it on again.
+                    out["reset_seen"] = True
+                    out["factory_pw"] = bool(sn.get("factory"))
             out["root_install"] = self._root_install_ready()
         seen = getattr(self, "_ssh_seen", None)
         if seen:                                 # BUILD 557: shown plainly once the install has run in this visit
@@ -3127,7 +3203,15 @@ class Wizard:
 
     def plugin_state(self) -> dict:
         """none (nothing answering) / old (answers, cannot take updates: one more line, once) / current / behind.
-        BUILD 485: with no link, the box is asked by the firewall's own address ("open": True)."""
+        BUILD 485: with no link, the box is asked by the firewall's own address ("open": True).
+        BUILD 612 (a running firewall, 16 Dec 2026: the setup updated its plugin by itself; the maintainer: "Tighten - yes"): "ask_first" on a
+        firewall set up the careful way (already running): the page offers the update and waits for a press."""
+        got = self._plugin_state()
+        if got.get("state") == "behind" and self._recall("mode") == "audit":
+            got["ask_first"] = True
+        return got
+
+    def _plugin_state(self) -> dict:
         if not plugin_present():             # BUILD 513: the public beta 1 build has no plugin to compare with
             return {"state": "none"}
         from hanbi_box import VERSION
@@ -3417,6 +3501,18 @@ class Wizard:
         return self._start("write-time-zone", work)
 
     # -- will the firewall's hardware be happy with Zenarmor (the plugin reads the facts; the judging is here)
+    def zenarmor_running(self) -> dict:
+        """BUILD 606: is Zenarmor's engine running, from the firewall's own service list. Reads only; {"running": None}
+        when it cannot be told."""
+        from pazuzu_core import service_reads
+        getter = self._api_getter()
+        if getter is None:
+            return {"running": None}
+        try:
+            return {"running": service_reads.zenarmor_running(getter(service_reads.SERVICES))}
+        except Exception:  # noqa: BLE001 - not known stays not known
+            return {"running": None}
+
     def hardware_state(self) -> dict:
         """What the plugin reads about the processor, memory, disk and network cards, judged against what Zenarmor publishes.
         Reads only."""
@@ -3511,6 +3607,29 @@ class Wizard:
             return False
 
     def wifi_state(self) -> dict:
+        out = self._wifi_state()
+        # BUILD 612 (a running firewall, 16 Dec 2026, the Wi-Fi dongle taken out: the back door and the phone backup were offered, and
+        # the backup failed with "Changing interface binding is not allowed"): what is offered goes by the Wi-Fi cards the
+        # plugin sees plugged in (the system's own list), not by a Wi-Fi device left in the firewall's settings.
+        if not out.get("done") and self._wifi_none_plugged():
+            out["no_card_plugged"] = True
+        return out
+
+    def _wifi_none_plugged(self) -> bool:
+        """True only when the plugin answers and says the system lists no Wi-Fi card. Unsure (no plugin, an old one, no
+        answer) is False, so nothing is taken away on a guess."""
+        try:
+            if not self._box_up():
+                return False
+            box = self._acts.source.box
+            if not box.can("hardware"):
+                return False
+            got = box.hardware_status()
+        except Exception:  # noqa: BLE001
+            return False
+        return isinstance(got, dict) and isinstance(got.get("wifi"), list) and not got["wifi"]
+
+    def _wifi_state(self) -> dict:
         got = getattr(self, "_wifi_done", None)
         # The Wi-Fi lives on the box and is set up through the plugin: with no plugin answering
         # (a reset box, say) what was remembered is not true any more, so it is not shown as done.
@@ -3746,6 +3865,7 @@ class Wizard:
             # box, 2 Nov 2026: "No port is known for the Trusted Network" with igc0 showing as Trusted on the page).
             trusted = str(d["trusted"])
         dhcp = d.get("dhcp") if d.get("dhcp") in ("kea", "dnsmasq") else None    # BUILD 499: the person's pick
+        hold = self._ap_hold(ap_ask)             # BUILD 609: the access point keeps its address through a move to Kea
         if not self._can_change():
             raise WizardError("Register your passkey first.")
         session = self._installer_session()
@@ -3760,7 +3880,7 @@ class Wizard:
                 zvl = zv.ZoneVlans(we.Engine(session, base, probe), rng=_rng, trace_to=Path("scan_results") / time.strftime("vlan_trace_%Y%m%d-%H%M%S.json"))
                 try:
                     named = [str((a or {}).get("device")) for a in current.values() if isinstance(a, dict) and (a or {}).get("device")]
-                    plan = zvl.plan(zones, trusted, ports, in_use=named, wifi=wifi, dhcp=dhcp)   # any port a zone names, whatever its state
+                    plan = zvl.plan(zones, trusted, ports, in_use=named, wifi=wifi, dhcp=dhcp, hold=hold)   # any port a zone names, whatever its state
                     outs = zvl.apply(plan, lambda digest, lines: self.window_gate(digest, list(lines)))
                 except we.WriteError as exc:
                     raise WizardError(str(exc) + self._trace_note(zvl))
@@ -3837,12 +3957,19 @@ class Wizard:
 
                 if ap_ip and specs:
                     try:
-                        got = apx.add_networks(ap_ip, specs, ap_pw, post=ap_post, say=print)
+                        # BUILD 610 (the maintainer: "over a minute for the AP?"): IPv6 off and handing out off go in the same change,
+                        # one restart instead of three; its steps show on the page as they happen ("Access point: ...")
+                        got = apx.add_networks(ap_ip, specs, ap_pw, post=ap_post, say=lambda t: print("Access point: " + t),
+                                               ipv6_off=ap_in.get("ipv6_off") is not False,
+                                               dhcp_off=ap_in.get("dhcp_off") is not False)
                         lines.append("Access point: created " + ", ".join(sorted({("“%s” on the home network" % m["ssid"]) if m["tag"] is None
                                      else ("“%s” on VLAN %s" % (m["ssid"], m["tag"])) for m in got.get("made") or []}))
                                      + " — your zone Wi-Fi broadcasts from it now, scrambled with the "
                                      "zones; it stays reachable on its own network for admin, and never broadcasts management.")
-                        _ap_cleanup()
+                        if got.get("ipv6_off"):
+                            lines.append("Access point: IPv6 switched off.")
+                        if got.get("dhcp_off"):
+                            lines.append("Access point: it no longer hands out addresses; the firewall does, on the VLAN.")
                         tag_zone = {int(t): z for z, t in zone_tag.items()}
                         self._note_zone_wifi({("trusted" if m["tag"] is None else tag_zone.get(int(m["tag"]))):
                                               {"ssid": str(m["ssid"]), "where": "ap"} for m in got.get("made") or []})
@@ -3878,6 +4005,49 @@ class Wizard:
             return {"lines": lines, "can_undo": bool(outs)}
 
         return self._start("write-zone-vlans", work)
+
+    def _ap_hold(self, ap_ask) -> list:
+        """BUILD 609 (the prototype, 16 Dec 2026): the access point being set up in this press, by its address and hardware
+        address, so a move of the address handout to Kea reserves the address it has (it restarts its network during its
+        own change and took a new one). Its hardware address is the one the page found it by, or the firewall's own list
+        of devices. [] when it is not known; the move then goes as before."""
+        if not isinstance(ap_ask, dict) or not ap_ask.get("networks"):
+            return []
+        ip = str(ap_ask.get("ip") or "").strip()
+        mac = str(ap_ask.get("mac") or "").strip().lower()
+        if ip and not re.fullmatch(r"([0-9a-f]{2}[:-]){5}[0-9a-f]{2}", mac):
+            try:
+                for c in (self._box_status_view().get("clients") or []):
+                    if isinstance(c, dict) and str(c.get("ip") or "") == ip and c.get("mac"):
+                        mac = str(c["mac"]).lower()
+                        break
+            except Exception:  # noqa: BLE001 - unknown: no reservation, as before
+                mac = ""
+        return [{"ip": ip, "hw": mac, "name": str(ap_ask.get("name") or "access-point")}] if ip and mac else []
+
+    OWN_UDP = re.compile(r"^Pazuzu: (allow [0-9a-f:]{17} any udp out|camera live video \(internet only\))$")
+
+    def udp_narrow_start(self) -> dict:
+        """BUILD 612 (a running firewall, 16 Dec 2026): Pazuzu's own UDP allows made before this build let every UDP port out, so DNS,
+        time and QUIC read drifted because of Pazuzu itself. Each one gets the port list PZ_udp_open (all but 53, 123, 443);
+        nothing else in it changes, and Undo puts each back. Only rows that say they are Pazuzu's are touched."""
+        from pazuzu_core import block_allow as ba
+
+        def run(engine, gate):
+            cap = we.CAPS["fw_rule"]
+            mine = [r for r in engine._rows(cap, "Pazuzu") if self.OWN_UDP.match(str(r.get("description") or ""))
+                    and not str(r.get("destination_port") or "").strip() and r.get("uuid")]
+            if not mine:
+                return [], ["Pazuzu's own UDP allows already leave out DNS, time and QUIC."]
+            head = [f"Pazuzu's own UDP allows ({len(mine)}) keep sending UDP to the internet, all but DNS (53), time (123) and QUIC (443)"]
+            head += ["  " + str(r.get("description")) for r in mine]
+            outs = []
+            if not engine.exists("cloud_alias", ba.UDP_OPEN):
+                outs.append(engine.apply(engine.build("cloud_alias", ba.udp_open_alias_values()), lambda dg, ln: gate(dg, head + list(ln))))
+            plans = [engine.change("fw_rule", str(r["uuid"]), {"destination_port": ba.UDP_OPEN}) for r in mine]
+            outs += engine.apply_many(plans, lambda dg, ln: gate(dg, head + list(ln)))
+            return outs, [f"Pazuzu's own UDP allows ({len(mine)}) now leave out DNS, time and QUIC. Undo puts them back."]
+        return self._engine_job("write-udp-narrow", run)
 
     def _ssh_port(self) -> int:
         """The random SSH port this install was given (the same one the printed page shows)."""
@@ -4654,6 +4824,7 @@ class Wizard:
         def work() -> dict:
             lines = ["Update the firewall's software to the newest version it offers",
                      "It does not restart the firewall; if one is needed, that is a separate button",
+                     "Then bring the Hanbi plugin up to date, when this app carries a newer one",
                      self._uses_words()]
             if not self.window_gate(plan_digest("firmware-update", {}), lines):
                 raise WizardError("Not approved with a passkey; nothing was updated.")
@@ -4669,9 +4840,42 @@ class Wizard:
                 if got is None:
                     raise WizardError(f"The update stopped: {_plain_firewall(exc)}")
             self._firmware_updated = True          # from now on a "needs a restart" from the firewall is about this update
+            said = self._plugin_after_update()
+            if said:
+                print(said)
+                if isinstance(got, dict):
+                    got = {**got, "plugin": said, "lines": list(got.get("lines") or []) + ([said] if got.get("lines") else [])}
             return got
 
         return self._start("firmware-update", work)
+
+    PLUGIN_WAIT_POLLS, PLUGIN_WAIT_SECONDS = 24, 5
+
+    def _plugin_after_update(self, sleep=time.sleep) -> str:
+        """BUILD 597 (the maintainer, 7 Dec 2026: "it should update the plugin after a Firewall update"): one flow, not two. Once
+        the firewall's own update is done, the plugin is brought up to date in the same job, signed as ever (the plugin
+        checks the signature itself). It may be restarting with the firewall's services, so it is given two minutes to
+        answer. Whatever happens, the firewall's update stands; this only says what became of the plugin."""
+        try:
+            st = self.plugin_state()
+            for _ in range(self.PLUGIN_WAIT_POLLS):
+                if st.get("state") != "none":
+                    break
+                sleep(self.PLUGIN_WAIT_SECONDS)
+                st = self.plugin_state()
+            state = st.get("state")
+            if state == "current":
+                return f"The Hanbi plugin is up to date ({st.get('theirs') or st.get('mine')})."
+            if state == "none":
+                return "The Hanbi plugin did not answer after the update. Once it does, the plugin line offers its update."
+            if state == "old":
+                return ""
+            got = self.plugin_update(sleep=sleep)
+            return f"The Hanbi plugin was brought up to date too ({got.get('version')})."
+        except WizardError as exc:
+            return "The firewall is updated; the Hanbi plugin was not: " + str(exc)
+        except Exception as exc:  # noqa: BLE001 - never undoes the firewall's update
+            return "The firewall is updated; the Hanbi plugin was not: " + _plain(exc)
 
     UPDATE_LANDED_POLLS = 60          # times the version is read after an update that lost its own report
     UPDATE_LANDED_WAIT = 5.0          # seconds between them (five minutes in all: a restart takes a couple)
@@ -4911,8 +5115,13 @@ class Wizard:
     # plugin and its code live in /root and outlive a reset to factory, so after one the link still answers, and the
     # plugin step sends a newer plugin by itself again instead of asking for the line. Forgetting it here was what
     # stopped that on the lab box, reset after every run. A different box at the same address refuses its code.
+    # BUILD 603 (a test box at the address an older one had, 15 Dec 2026: its access card listed the older box's Wi-Fi):
+    # the zones, the Wi-Fi names, the certificate's name and the other per-firewall notes go with the rest.
     FIREWALL_CHOICES = ("admin_user", "root_off", "root_pw", "vpn_instance", "vpn_host", "wifi_backdoor",
-                        "host_choice", "ddns_name", "shield_types", "zones_later", "wifi_backup")
+                        "host_choice", "ddns_name", "shield_types", "zones_later", "wifi_backup",
+                        "zone_wifi", "zone_vlans", "network_scrambled", "wifi_cannot_host", "cert_name", "gui_name",
+                        "kids_provider", "ids_refused", "setup_finished", "usb_backup", "confirmed_controls",
+                        "ssh_host_key", "private_relay")
 
     def _forget_firewall_choices(self) -> None:
         """What was done to an older firewall (its admin, root switched off, its VPN) is not true of a new one."""
@@ -5733,6 +5942,9 @@ class Wizard:
             return None
         lan = at("trusted")
         aliases = (getter("/api/firewall/alias/search_item?rowCount=-1&searchPhrase=IoT_") or {}).get("rows") or []
+        if lan is not None:                              # BUILD 595: the home network's everyday ports
+            aliases = list(aliases) + list((getter("/api/firewall/alias/search_item?rowCount=-1&searchPhrase="
+                                                   + iot_cloud.HOME_ALIAS) or {}).get("rows") or [])
         if rules is None:
             rules = (getter("/api/firewall/filter/search_rule?rowCount=-1&searchPhrase=Pazuzu") or {}).get("rows") or []
         status = None
@@ -5840,110 +6052,155 @@ class Wizard:
         own address there), the stock DHCP server's time option when Kea is not in use, and the admin session timeout."""
         from pazuzu_core import service_reads
         getter = self._api_getter()
-        out = {"kea": [], "dnsmasq_option": False, "session": False, "console_menu": False, "ids": [], "refresh": [], "dnat": [], "dot": [],
+        out = {"kea": [], "dnsmasq_option": False, "session": False, "console_menu": False, "ids": [], "refresh": [], "dnat": [], "dnat_fix": [], "dot": [],
                "dot_enable": [], "dot_off": [], "vpn_rules": [], "vpn_acl": "", "iot_cloud": None, "forwards": [],
                "notes": [], "unread": []}
         if getter is None:
             out["unread"].append("everything: Pazuzu is not signed in to the firewall")
             return out
 
-        def unread(part, exc):
-            why = ("the firewall did not allow Pazuzu's account to read it" if isinstance(exc, PermissionError)
-                   else str(exc) if isinstance(exc, (LookupError, ValueError)) else _plain_firewall(exc))
-            out["unread"].append(f"{part} ({why})")
-        try:                                       # what the VPN may reach (full tunnel): its rules
-            va = self._vpn_access(getter)
-            if va and va["missing"] and we.probe_ready(self._probe, we.CAPS["fw_rule"])[0]:
-                out["vpn_rules"] = va["missing"]
-            if va and va.get("acl_missing") and we.probe_ready(self._probe, we.CAPS["unbound_acl"])[0]:
-                out["vpn_acl"] = va["net"]
-        except Exception as exc:
-            unread("the VPN's rules", exc)
-        try:                                       # what smart devices need from the internet, internet only
-            from pazuzu_core import iot_cloud
-            ic = self._iot_cloud(getter)
-            if ic is not None and not iot_cloud.done(ic):
-                if all(we.probe_ready(self._probe, we.CAPS[c])[0] for c in ("fw_rule", "cloud_alias")):
-                    out["iot_cloud"] = ic
-                else:
-                    out["notes"].append("The smart devices' cloud links wait for the firewall check to run again "
-                                        "(Check the firewall again).")
-        except Exception as exc:
-            unread("what smart devices need from the internet", exc)
-        try:                                       # the person's own forwards, buried under the internet-side deny
-            from pazuzu_core import forwards as fwd
-            fw = self._forwards(getter)
-            if fw and fwd.buried(fw):
-                if we.probe_ready(self._probe, we.CAPS["dnat_rule"])[0]:
-                    out["forwards"] = fwd.buried(fw)
-                else:
-                    out["notes"].append("Your port forwards wait for the firewall check to run again (Check the firewall again).")
-        except Exception as exc:
-            unread("your port forwards", exc)
-        try:                                       # DNS redirects on every network with a port (home too since BUILD 579), and DNS over TLS
-            guard = self._dns_guard(getter)
-            red, dot = guard.get("redirects") or {}, guard.get("dot") or {}
-            ntp = guard.get("ntp_redirects") or {}              # time redirects, made with the DNS ones (BUILD 424)
-            if red.get("plan") or ntp.get("plan") or dot.get("add") or dot.get("enable") or dot.get("off"):
-                ready = {c: we.probe_ready(self._probe, we.CAPS[c])[0] for c in ("dnat_rule", "unbound_dot")}
-                if (red.get("plan") or ntp.get("plan")) and ready["dnat_rule"]:
-                    out["dnat"] = list(red.get("plan") or []) + list(ntp.get("plan") or [])
-                if ready["unbound_dot"]:
-                    out["dot"] = [list(x) for x in dot.get("add") or []]
-                    out["dot_enable"] = list(dot.get("enable") or [])
-                    out["dot_off"] = list(dot.get("off") or [])
-                if not all(ready.values()):
-                    out["notes"].append("The DNS redirects or DNS over TLS wait for the firewall check to run again "
-                                        "(Check the firewall again).")
-            out["notes"] += list(red.get("notes") or []) + list(ntp.get("notes") or [])
-            if dot.get("why") and not (dot.get("add") or dot.get("enable") or dot.get("off")) and dot.get("on") is False:
-                out["notes"].append(dot["why"] + ".")
-            if guard.get("redirects") is None:
-                out["unread"].append("the DNS redirects (the firewall's port forwards could not be read)")
-            if guard.get("dot") is None:
-                out["unread"].append("DNS over TLS (the firewall's DNS settings could not be read)")
-        except Exception as exc:
-            unread("the DNS redirects and DNS over TLS", exc)
-        try:                                       # the downloaded lists' nightly refresh, on the firewall's own scheduler
-            from pazuzu_core import list_refresh
-            out["refresh"] = list_refresh.missing(((getter(list_refresh.CRON + "/search_jobs?rowCount=-1&searchPhrase=") or {})
-                                                   .get("rows") or []))
-        except Exception as exc:
-            out["refresh"] = []
-            unread("the nightly refresh", exc)
-        try:                                       # packet inspection on, but the baseline's rulesets are not
-            from pazuzu_core import ids_rulesets
-            out["ids"] = [f for f in ids_rulesets.missing(ids_rulesets.rows_of(getter(ids_rulesets.LIST)))
-                          if f not in self._ids_refused()]
-        except Exception as exc:
-            out["ids"] = []
-            unread("packet inspection's rulesets", exc)
-        reads = service_reads.read(getter)
-        for s in reads.get("kea_subnets") or []:
-            if s["has_field"] and not s["ntp"]:
-                ip = self._firewall_address_in(s["subnet"], getter)
-                if ip:
-                    out["kea"].append({"uuid": s["uuid"], "subnet": s["subnet"], "ip": ip})
-                else:
-                    out["notes"].append(f"The DHCP network {s['subnet']} is not on one of the firewall's own ports, so it was left alone.")
-        if not reads.get("kea_subnets") and reads.get("dhcp_ntp") is False:
-            out["dnsmasq_option"] = True
-        try:
-            box = self._acts.source.box if self._box_up() else None
-            got = box.admin_session_status() if box is not None and hasattr(box, "admin_session_status") else None
-            if box is not None and box.can("admin_session_set") and isinstance(got, dict) and got.get("state") == "ok" \
-                    and not (got.get("set") and 0 < int(got.get("minutes") or 0) <= 15):
-                out["session"] = True
-        except Exception:
-            pass
-        try:                                                 # BUILD 583: the console menu's password
-            box = self._acts.source.box if self._box_up() else None
-            got = box.console_menu_status() if box is not None and hasattr(box, "console_menu_status") else None
-            if box is not None and box.can("console_menu_set") and isinstance(got, dict) and got.get("state") == "ok" \
-                    and not got.get("protected"):
-                out["console_menu"] = True
-        except Exception:
-            pass
+        # BUILD 597 (the maintainer, 7 Dec 2026: "from button to ask -> 51 seconds"): the nine reads below do not depend on each
+        # other, and each waits on the firewall. They run side by side, each into its own copy of the list, and are
+        # put together in this order afterwards, so the words and their order are what they were one after another.
+        blank = json.dumps(out)
+
+        def mk_unread(out):
+            def unread(part, exc):
+                why = ("the firewall did not allow Pazuzu's account to read it" if isinstance(exc, PermissionError)
+                       else str(exc) if isinstance(exc, (LookupError, ValueError)) else _plain_firewall(exc))
+                out["unread"].append(f"{part} ({why})")
+            return unread
+
+        def part_0(out, unread):
+            try:                                       # what the VPN may reach (full tunnel): its rules
+                va = self._vpn_access(getter)
+                if va and va["missing"] and we.probe_ready(self._probe, we.CAPS["fw_rule"])[0]:
+                    out["vpn_rules"] = va["missing"]
+                if va and va.get("acl_missing") and we.probe_ready(self._probe, we.CAPS["unbound_acl"])[0]:
+                    out["vpn_acl"] = va["net"]
+            except Exception as exc:
+                unread("the VPN's rules", exc)
+
+        def part_1(out, unread):
+            try:                                       # what smart devices need from the internet, internet only
+                from pazuzu_core import iot_cloud
+                ic = self._iot_cloud(getter)
+                if ic is not None and not (iot_cloud.done(ic) and iot_cloud.home_done(ic)):
+                    if all(we.probe_ready(self._probe, we.CAPS[c])[0] for c in ("fw_rule", "cloud_alias")):
+                        out["iot_cloud"] = ic
+                    else:
+                        out["notes"].append("The smart devices' cloud links wait for the firewall check to run again "
+                                            "(Check the firewall again).")
+            except Exception as exc:
+                unread("what smart devices need from the internet", exc)
+
+        def part_2(out, unread):
+            try:                                       # the person's own forwards, buried under the internet-side deny
+                from pazuzu_core import forwards as fwd
+                fw = self._forwards(getter)
+                if fw and fwd.buried(fw):
+                    if we.probe_ready(self._probe, we.CAPS["dnat_rule"])[0]:
+                        out["forwards"] = fwd.buried(fw)
+                    else:
+                        out["notes"].append("Your port forwards wait for the firewall check to run again (Check the firewall again).")
+            except Exception as exc:
+                unread("your port forwards", exc)
+
+        def part_3(out, unread):
+            try:                                       # DNS redirects on every network with a port (home too since BUILD 579), and DNS over TLS
+                guard = self._dns_guard(getter)
+                red, dot = guard.get("redirects") or {}, guard.get("dot") or {}
+                ntp = guard.get("ntp_redirects") or {}              # time redirects, made with the DNS ones (BUILD 424)
+                if red.get("plan") or ntp.get("plan") or red.get("fix") or dot.get("add") or dot.get("enable") or dot.get("off"):
+                    ready = {c: we.probe_ready(self._probe, we.CAPS[c])[0] for c in ("dnat_rule", "unbound_dot")}
+                    if (red.get("plan") or ntp.get("plan")) and ready["dnat_rule"]:
+                        out["dnat"] = list(red.get("plan") or []) + list(ntp.get("plan") or [])
+                    if red.get("fix") and ready["dnat_rule"]:               # BUILD 587: older redirects get the exception
+                        out["dnat_fix"] = list(red["fix"])
+                    if ready["unbound_dot"]:
+                        out["dot"] = [list(x) for x in dot.get("add") or []]
+                        out["dot_enable"] = list(dot.get("enable") or [])
+                        out["dot_off"] = list(dot.get("off") or [])
+                    if not all(ready.values()):
+                        out["notes"].append("The DNS redirects or DNS over TLS wait for the firewall check to run again "
+                                            "(Check the firewall again).")
+                out["notes"] += list(red.get("notes") or []) + list(ntp.get("notes") or [])
+                if dot.get("why") and not (dot.get("add") or dot.get("enable") or dot.get("off")) and dot.get("on") is False:
+                    out["notes"].append(dot["why"] + ".")
+                if guard.get("redirects") is None:
+                    out["unread"].append("the DNS redirects (the firewall's port forwards could not be read)")
+                if guard.get("dot") is None:
+                    out["unread"].append("DNS over TLS (the firewall's DNS settings could not be read)")
+            except Exception as exc:
+                unread("the DNS redirects and DNS over TLS", exc)
+
+        def part_4(out, unread):
+            try:                                       # the downloaded lists' nightly refresh, on the firewall's own scheduler
+                from pazuzu_core import list_refresh
+                out["refresh"] = list_refresh.missing(((getter(list_refresh.CRON + "/search_jobs?rowCount=-1&searchPhrase=") or {})
+                                                       .get("rows") or []))
+            except Exception as exc:
+                out["refresh"] = []
+                unread("the nightly refresh", exc)
+
+        def part_5(out, unread):
+            try:                                       # packet inspection on, but the baseline's rulesets are not
+                from pazuzu_core import ids_rulesets
+                out["ids"] = [f for f in ids_rulesets.missing(ids_rulesets.rows_of(getter(ids_rulesets.LIST)))
+                              if f not in self._ids_refused()]
+            except Exception as exc:
+                out["ids"] = []
+                unread("packet inspection's rulesets", exc)
+
+        def part_6(out, unread):
+            reads = service_reads.read(getter)
+            for s in reads.get("kea_subnets") or []:
+                if s["has_field"] and not s["ntp"]:
+                    ip = self._firewall_address_in(s["subnet"], getter)
+                    if ip:
+                        out["kea"].append({"uuid": s["uuid"], "subnet": s["subnet"], "ip": ip})
+                    else:
+                        out["notes"].append(f"The DHCP network {s['subnet']} is not on one of the firewall's own ports, so it was left alone.")
+            if not reads.get("kea_subnets") and reads.get("dhcp_ntp") is False:
+                out["dnsmasq_option"] = True
+
+        def part_7(out, unread):
+            try:
+                box = self._acts.source.box if self._box_up() else None
+                got = box.admin_session_status() if box is not None and hasattr(box, "admin_session_status") else None
+                if box is not None and box.can("admin_session_set") and isinstance(got, dict) and got.get("state") == "ok" \
+                        and not (got.get("set") and 0 < int(got.get("minutes") or 0) <= 15):
+                    out["session"] = True
+            except Exception:
+                pass
+
+        def part_8(out, unread):
+            try:                                                 # BUILD 583: the console menu's password
+                box = self._acts.source.box if self._box_up() else None
+                got = box.console_menu_status() if box is not None and hasattr(box, "console_menu_status") else None
+                if box is not None and box.can("console_menu_set") and isinstance(got, dict) and got.get("state") == "ok" \
+                        and not got.get("protected"):
+                    out["console_menu"] = True
+            except Exception:
+                pass
+
+        parts = [part_0, part_1, part_2, part_3, part_4, part_5, part_6, part_7, part_8]
+        mine = [json.loads(blank) for _ in parts]
+
+        def one(i):
+            try:
+                parts[i](mine[i], mk_unread(mine[i]))
+            except Exception as exc:                        # a part's own error is said, never lost
+                mk_unread(mine[i])("part of the reading", exc)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+            list(pool.map(one, range(len(parts))))
+        for got in mine:
+            for k, v in got.items():
+                if isinstance(v, list):
+                    out[k] = out[k] + v
+                elif v:
+                    out[k] = v
         return out
 
     HAPPY_COVERS = ("the time server handed out by DHCP", "the admin session timeout", "the console menu's password", "packet inspection's rulesets",
@@ -6153,7 +6410,7 @@ class Wizard:
         """The list, built from what the engine already knows. Each part that cannot be read is left out, never
         guessed; the list is still a list."""
         from pazuzu_core import needs_list as nd
-        controls, nags, looks, fw = [], [], [], None
+        controls, nags, looks, fw, down = [], [], [], None, 0
         acts = getattr(self, "_acts", None)
         try:
             st = acts.source.state(None) if acts is not None else {}
@@ -6168,6 +6425,8 @@ class Wizard:
         try:
             if acts is not None and self._box_up():
                 status = (acts.source.box.read() or {}).get("status") or {}
+                cr = status.get("critical") or {}                # BUILD 597: services down count toward happiness
+                down = max(0, int(cr.get("total") or 0) - int(cr.get("up") or 0)) if cr.get("total") else 0
                 for page in ((status.get("display") or {}).get("pages") or []):
                     if isinstance(page, dict) and page.get("id") == "blocks":
                         looks = list(((page.get("summary") or {}).get("look")) or [])
@@ -6177,8 +6436,27 @@ class Wizard:
             fw = self.firmware()
         except Exception:  # noqa: BLE001
             fw = None
-        got = nd.build(controls, nags, looks, fw, read_only=read_only)
+        kept = self._accepted_drift()
+        got = nd.build(controls, nags, looks, fw, read_only=read_only, accepted=kept)
+        blocking = self._blocking()                              # BUILD 598: paused blocking counts, here and on the box
+        got["blocking"] = blocking
+        got["happiness"] = nd.happiness(got, down, paused=blocking["state"] == "paused")   # BUILD 597: one index, here and on the box
+        # BUILD 598: what was kept on purpose (each with a way back), what changed lately, and the score's last week
+        got["kept"] = [{"id": "kept:" + hashlib.sha256(k.encode("utf-8")).hexdigest()[:12], "text": str((v or {}).get("title") or k.split("|")[0]),
+                        "at": int((v or {}).get("at") or 0), "actions": [{"id": "takeback", "label": "Count it again", "passkey": False}]}
+                       for k, v in sorted(kept.items(), key=lambda kv: -int((kv[1] or {}).get("at") or 0)) if isinstance(v, dict)]
+        got["changed"] = list(reversed(self._load_json(self.CHANGES_FILE, [])[-5:]))
+        try:
+            if controls:                                         # only a real reading goes into the trend
+                hist = nd.trend_note(self._load_json(self.TREND_FILE, {}), time.strftime("%Y-%m-%d"), got["happiness"]["score"])
+                if hist != getattr(self, "_trend_said", None):
+                    self._save_json(self.TREND_FILE, hist)
+                    self._trend_said = hist
+                got["happiness"]["trend"] = nd.trend(hist)
+        except Exception:  # noqa: BLE001
+            pass
         self._needs_last = got
+        self._needs_at = time.monotonic()           # BUILD 601: box_verdict reuses a list this fresh
         return nd.public(got)
 
     def needs_act(self, d) -> dict:
@@ -6188,6 +6466,15 @@ class Wizard:
         d = d if isinstance(d, dict) else {}
         item_id, action_id = str(d.get("id") or ""), str(d.get("action") or "")
         held = getattr(self, "_needs_last", None) or {}
+        if item_id.startswith("kept:") and action_id == "takeback":      # BUILD 598: a kept drift counts again
+            kept = self._accepted_drift()
+            for k in list(kept):
+                if "kept:" + hashlib.sha256(k.encode("utf-8")).hexdigest()[:12] == item_id:
+                    kept.pop(k)
+                    self._save_json(self.ACCEPTED_FILE, kept)
+                    self._change_note("keep-taken-back", "done")
+                    return {"item": item_id, "kept": False}
+            raise WizardError("That is not on the kept list any more.")
         item = nd.find(held, item_id)
         if item is None:                                  # the list may be stale: build it once more and look again
             self.needs()
@@ -6201,15 +6488,37 @@ class Wizard:
         if action.get("explain"):
             return {"item": item_id, "explain": action["explain"]}
         if action.get("view"):
-            return {"item": item_id, "open": action["view"]}
+            got = {"item": item_id, "open": action["view"]}
+            if action.get("control"):                     # BUILD 605: the setting's own sheet on that page
+                got["control"] = action["control"]
+            return got
+        if action.get("url"):
+            return {"item": item_id, "url": action["url"]}
         if action.get("box"):                             # the box's own call (keep blocking, allow for 30 s)
             acts = getattr(self, "_acts", None)
             if acts is None or not self._box_up():
                 raise WizardError("The box is not reachable from here right now.")
             got = acts.source.box.post(str(action["box"]["call"]), dict(action["box"].get("body") or {}))
             return {"item": item_id, "box": got if isinstance(got, dict) else {"ok": True}}
+        if kind == "drift" and action_id == "accept":     # BUILD 595: a rule of the person's own, kept on purpose
+            got = self._accepted_drift()
+            key = str(item.get("_accept") or "")
+            if not key:
+                raise WizardError("That one cannot be kept on purpose.")
+            got[key] = {"title": str(item.get("text") or "")[:80], "at": int(time.time())}
+            self._save_json(self.ACCEPTED_FILE, got)
+            self._change_note("keep-on-purpose", "done")
+            return {"item": item_id, "kept": True}
+        if kind == "drift" and action_id == "time":       # BUILD 598: the fixes the Shields card carried as loose buttons
+            return dict(self.time_service_start(), item=item_id)
+        if kind == "drift" and action_id == "ipv6":
+            return dict(self.ipv6_off_start(), item=item_id)
         if kind == "drift" and action_id == "fix":
             return dict(self.happy_finish_start(), item=item_id)
+        if kind == "drift" and action_id == "narrow":     # BUILD 612: Pazuzu's own UDP allows leave out DNS, time, QUIC
+            return dict(self.udp_narrow_start(), item=item_id)
+        if kind == "newcomer" and action_id == "mine":
+            return dict(self.newcomer_mine(dict(item.get("_quarantine") or {})), item=item_id)
         if kind == "newcomer" and action_id == "quarantine":
             return dict(self.quarantine_add(dict(item.get("_quarantine") or {})), item=item_id)
         if kind == "allow":
@@ -6241,27 +6550,61 @@ class Wizard:
         if not controls or st.get("source") == "sample":
             return {"sent": False}
         counts = {k: sum(1 for c in controls if c.get("status") == k) for k in ("enforced", "drifted", "unverified")}
+        try:                                          # BUILD 597: a drift kept on purpose is not "drifted" on the box either
+            from pazuzu_core import needs_list as _nd
+            kept = set(self._accepted_drift())
+            kept_now = [c for c in controls if c.get("status") == "drifted" and _nd.accept_key(c) in kept]
+            counts["drifted"] -= len(kept_now)
+            controls = [c for c in controls if c not in kept_now]
+        except Exception:  # noqa: BLE001
+            pass
         try:
             newcomers = [str(n.get("text") or "")[:200] for n in self.quarantine_suggestions()][:3]
         except Exception:  # noqa: BLE001
             newcomers = []
         try:                                          # BUILD 582: the list's cost rides along, so the box's happiness is 100 less the list
             from pazuzu_core import needs_list as nd
-            self.needs()
-            needs_cost = nd.cost(getattr(self, "_needs_last", None) or {}, skip=("look",))
+            if time.monotonic() - float(getattr(self, "_needs_at", 0) or 0) > 15:   # BUILD 601: not twice per page read
+                self.needs()
+            last = getattr(self, "_needs_last", None) or {}
+            needs_cost = nd.cost(last, skip=("look",))
+            # BUILD 598: the same lines at the same prices as this page, and whether blocking is paused
+            v_costs = nd.verdict_costs(last.get("happiness") or {})
+            v_paused = (last.get("blocking") or {}).get("state") == "paused"
+            if v_paused:
+                needs_cost = min(100, needs_cost + nd.PAUSED_COST)
         except Exception:  # noqa: BLE001
-            needs_cost = None
+            needs_cost, v_costs, v_paused = None, [], False
         body = dict(counts, of=len(controls),
                     drifted_titles=[str(c.get("title") or c.get("id") or "")[:60] for c in controls if c.get("status") == "drifted"][:12],
                     newcomers=newcomers, by="box" if self.phone else "manager")
         if needs_cost is not None:
             body["needs"] = needs_cost
+        if v_costs:
+            body["costs"] = v_costs
+        if v_paused:
+            body["paused"] = True
         if not force and getattr(self, "_box_verdict_said", None) == body:
             return {"sent": False, "same": True}
         sent = self._box_tell("verdict", "/verdict", body)
         if sent:
             self._box_verdict_said = body
         return {"sent": sent}
+
+    def verify_and_tell(self) -> dict:
+        """The Finish page's checks, and then (BUILD 603, a test box, 15 Dec 2026: its screen said "all well" while the
+        Finish page said 4 things open, because no manager had read it yet) the box is told what was found, so its
+        screen has the same number from the end of the setup. Best effort, behind the answer."""
+        got = self.run_checks()
+
+        def tell():
+            try:
+                if self._box_up():
+                    self.box_verdict(force=True)
+            except Exception:  # noqa: BLE001 - the box keeps what it had
+                pass
+        threading.Thread(target=tell, daemon=True).start()
+        return got
 
     def _box_tell(self, ability: str, path: str, body: dict) -> bool:
         try:
@@ -6306,7 +6649,7 @@ class Wizard:
             consent[k] = on
             (self.key_dir / self.LEGAL_FILE).write_text(json.dumps({"terms": legal["terms"], "consent": consent}), encoding="utf-8")
         elif what == "send":
-            got = t.send(str(d.get("name") or ""))
+            got = t.send(str(d.get("name") or ""), token=self._beta_token())
             if not got.get("ok"):
                 raise WizardError(str(got.get("why") or "It was not sent."))
             self._box_sent_line()
@@ -6347,7 +6690,7 @@ class Wizard:
         lv = self.levels_state()
         todo = self.happy_todo()
         finish = bool(todo["kea"] or todo["dnsmasq_option"] or todo["session"] or todo["console_menu"] or todo["ids"] or todo["refresh"]
-                      or todo["dnat"] or todo["dot"] or todo["dot_enable"] or todo["dot_off"] or todo["vpn_rules"]
+                      or todo["dnat"] or todo["dnat_fix"] or todo["dot"] or todo["dot_enable"] or todo["dot_off"] or todo["vpn_rules"]
                       or todo["vpn_acl"] or todo["iot_cloud"] or todo["forwards"])
         # BUILD 480: on a Hanbi set up from the app, Secure Shell goes off last (it is open from the factory for the prep;
         # the app and the box's screen are the way in). Read by the plugin; on a computer it is left to the manager.
@@ -6368,7 +6711,7 @@ class Wizard:
         minutes (through the plugin). Each is read back. Rules of the person's own are never changed here."""
         todo = self.happy_todo()
         if not (todo["kea"] or todo["dnsmasq_option"] or todo["session"] or todo["console_menu"] or todo["ids"] or todo["refresh"]
-                or todo["dnat"] or todo["dot"] or todo["dot_enable"] or todo["dot_off"] or todo["vpn_rules"]
+                or todo["dnat"] or todo["dnat_fix"] or todo["dot"] or todo["dot_enable"] or todo["dot_off"] or todo["vpn_rules"]
                 or todo["vpn_acl"] or todo["iot_cloud"] or todo["forwards"]):
             raise WizardError(self._happy_nothing_words(todo))
         from pazuzu_core.passkey_gate import plan_digest
@@ -6454,7 +6797,7 @@ class Wizard:
                                              "called \u201cPazuzu: ...\u201d)."]
                 except we.WriteError as exc:
                     said.append(f"The nightly refresh was not set: {exc}")
-            if todo["dnat"] or todo["dot"] or todo["dot_enable"] or todo["dot_off"]:
+            if todo["dnat"] or todo["dnat_fix"] or todo["dot"] or todo["dot_enable"] or todo["dot_off"]:
                 got, words = dns_guard.apply(engine, todo)
                 outs += got
                 said += words
@@ -6523,7 +6866,85 @@ class Wizard:
             mine = [h for h in (hosts or []) if isinstance(h, dict) and str(h.get("server") or "").strip() == g["target"]]
             names = sorted({".".join(p for p in (str(h.get("hostname") or ""), str(h.get("domain") or "")) if p) for h in mine})
             boxes.append({**g, "names": names, "overrides_read": hosts is not None})
-        return {"boxes": boxes, "why": ""}
+        try:
+            split = self.split_dns_state()
+        except Exception:  # noqa: BLE001 - the sheet still shows the forwards
+            split = {"can": False, "names": [], "written": [], "todo": False, "why": ""}
+        return {"boxes": boxes, "why": "", "split_dns": split}
+
+    def split_dns_state(self) -> dict:
+        """BUILD 591 / plugin 0.7.44 (a monitoring sweep, 4 Dec 2026: inside the house hanbi.net had no MX and no
+        SPF): a public name answered by a host override hides its other records at home unless Unbound is told to let
+        them through. The plugin keeps that list in its own file; this says what it holds and what it should. Reads only."""
+        out = {"can": False, "names": [], "written": [], "todo": False, "why": ""}
+        box = self._acts.source.box if getattr(self, "_acts", None) is not None else None
+        if box is None or not self._box_up() or not box.can("split_dns"):
+            out["why"] = "This needs the Pazuzu plugin, version 0.7.44 or newer."
+            return out
+        got = box.split_dns_status()
+        if got is None:
+            out["why"] = "The plugin could not read the resolver's names."
+            return out
+        out.update(can=True, names=list(got.get("names") or []), written=list(got.get("written") or []),
+                   todo=bool(got.get("todo")))
+        return out
+
+    def split_dns_change(self, d) -> dict:
+        """Let the other records of the names answered inside the house through ("sync"), or stop doing that ("undo").
+        Under the passkey; the plugin checks the resolver's whole configuration before it restarts it."""
+        from pazuzu_core.passkey_gate import plan_digest
+        d = d if isinstance(d, dict) else {}
+        action = d.get("action")
+        if action not in ("sync", "undo"):
+            raise WizardError("That was not understood.")
+        if not self._can_change():
+            raise WizardError("Register your passkey first.")
+        st = self.split_dns_state()
+        if not st["can"]:
+            raise WizardError(st["why"])
+        box = self._acts.source.box
+
+        def work() -> dict:
+            names = st["names"] if action == "sync" else st["written"]
+            lines = (["Inside the house, let the other records (mail, text) of these names resolve as usual: "
+                      + (", ".join(names) or "none"),
+                      "Each still answers with its inside address; the plugin writes one file of its own and the firewall "
+                      "checks the resolver's settings before it restarts it"] if action == "sync" else
+                     ["Stop letting the other records of " + (", ".join(names) or "these names") + " through inside the house"])
+            if not self.window_gate(plan_digest("split-dns-" + action, {"names": ",".join(names)}), lines):
+                raise WizardError("Not approved with a passkey. Nothing was changed.")
+            try:
+                got = box.split_dns(action)
+            except Exception as exc:
+                raise WizardError("The plugin did not answer: " + _plain_firewall(exc))
+            if not got.get("ok"):
+                raise WizardError(str(got.get("error") or "The plugin did not do it."))
+            if action == "undo":
+                done = "Done: names inside the house answer with their address only, as before." if got.get("changed") \
+                    else "There was nothing to take back."
+            elif not got.get("changed"):
+                done = "Already done: those names' other records resolve inside the house."
+            else:
+                done = ("Inside the house, " + ", ".join(got.get("names") or []) + " now keep their mail and other records. "
+                        "The resolver restarted; give it a minute.") if got.get("names") else \
+                    "No public name is answered inside the house any more, so Pazuzu's resolver file was removed."
+            return {"lines": [done], "can_undo": False}
+
+        return self._start("write-split-dns", work)
+
+    def _split_dns_after_override(self) -> str:
+        """Right after Pazuzu names a box inside the house: bring the plugin's list in line, so the new name keeps its
+        other records. Part of the same approved change; says what happened, never raises."""
+        try:
+            box = self._acts.source.box if getattr(self, "_acts", None) is not None else None
+            if box is None or not self._box_up() or not box.can("split_dns"):
+                return ""
+            got = box.split_dns("sync")
+        except Exception:  # noqa: BLE001 - the override itself is done; this part is said, not fatal
+            return " Its other records (mail, text) could not be let through yet; the Reaching-in sheet offers it again."
+        if got.get("ok"):
+            return " Its other records (mail, text) still resolve inside the house." if got.get("changed") or got.get("names") else ""
+        return " Its other records could not be let through (" + str(got.get("error") or "no reason given").rstrip(".") + ")."
 
     def forwards_name(self, d) -> dict:
         """Name a forwarded box inside the house: a host override (that public name -> the box's inside address) in the
@@ -6548,8 +6969,9 @@ class Wizard:
             if fwd.override_there(rows, name):
                 raise we.WriteError(f"{name} is already answered inside the house. Nothing was changed.")
             out = engine.apply(engine.build("unbound_host", values), gate)
+            more = self._split_dns_after_override()          # BUILD 591: the name keeps its MX and TXT at home
             return [out], [f"Inside the house, {name} now answers with {values['server']}. The resolver is reloading; "
-                           "give it a minute or two, then the name works from any device at home."]
+                           "give it a minute or two, then the name works from any device at home." + more]
         return self._engine_job("write-forward-name", run)
 
     # ------------------------------------------------------------------ KidsNet (BUILD 537, kids_net.py)
@@ -6665,9 +7087,20 @@ class Wizard:
                 else:
                     outs.append(engine.change_text("cloud_alias", iot_cloud.CAM_ALIAS, "content",
                                                    "\n".join(sorted(set(st.get("cam_macs") or []) | set(st["cams_missing"]))), yes))
+            if st.get("home_missing"):                      # BUILD 595: the everyday ports' list, or the ports it lacks
+                if not st.get("home_alias"):
+                    outs.append(engine.apply(engine.build("cloud_alias", iot_cloud.home_alias_values([p for p, _w in iot_cloud.HOME_PORTS])), yes))
+                else:
+                    outs.append(engine.change_text("cloud_alias", iot_cloud.HOME_ALIAS, "content",
+                                                   "\n".join(list(st.get("home_ports") or []) + list(st["home_missing"])), yes))
+            if "cam" in (st.get("rules_missing") or []):           # BUILD 612: the cameras' rule names PZ_udp_open
+                from pazuzu_core import block_allow as _ba
+                if not engine.exists("cloud_alias", _ba.UDP_OPEN):
+                    outs.append(engine.apply(engine.build("cloud_alias", _ba.udp_open_alias_values()), yes))
             iot_if, iot_net = st["iot"]
             lan = st.get("lan") or ("", "")
-            rules = [iot_cloud.rule_values(k, iot_if if k != "app" else lan[0], iot_net if k != "app" else lan[1])
+            on_lan = ("app", "home")
+            rules = [iot_cloud.rule_values(k, iot_if if k not in on_lan else lan[0], iot_net if k not in on_lan else lan[1])
                      for k in st.get("rules_missing") or []]
             if rules:
                 outs += engine.apply_many([engine.build("fw_rule", r) for r in rules], yes)
@@ -6675,6 +7108,9 @@ class Wizard:
                         + ", ".join(f"{p} ({w})" for p, w in iot_cloud.PORTS) + ".")
             if st.get("cams"):
                 said.append("Doorbells and cameras can send live video, internet only (" + ", ".join(st["cams"]) + ").")
+            if st.get("lan"):
+                said.append("Phones and computers on your home network can use push and mail, internet only: "
+                            + ", ".join(f"{p} ({w})" for p, w in iot_cloud.HOME_PORTS) + ".")
         except we.WriteError as exc:
             said.append(f"The smart devices' cloud links were not all made: {exc}")
         return [o for o in outs if o is not None], said
@@ -6817,8 +7253,32 @@ class Wizard:
             offers = dz.quarantine_offers(st.get("clients") or [], lambda d: self._zone_of_ip(nets, d.get("ip")), self._said_kinds(), held)
         except Exception:  # noqa: BLE001
             return []
+        mine = self._mine_macs()                     # BUILD 601: "It's mine" quiets an unnamed newcomer, never a probe
+        offers = [o for o in offers if not (o["mac"] in mine and o["score"] <= 1)]
         return [{"text": f"{o['name']} {o['why']}. Cut it off from everything until you have looked?", "label": "Quarantine",
-                 "critical": o["score"] >= 3, "quarantine": {"mac": o["mac"], "name": o["name"]}} for o in offers[:3]]
+                 "critical": o["score"] >= 3, "quarantine": {"mac": o["mac"], "name": o["name"], "score": o["score"]}}
+                for o in offers[:3]]
+
+    MINE = "mine|"
+
+    def _mine_macs(self) -> set:
+        return {k[len(self.MINE):] for k in self._ignored_offers() if k.startswith(self.MINE)}
+
+    def newcomer_mine(self, d) -> dict:
+        """BUILD 601: "It's mine" on a newcomer: kept with the ignored offers (Blocks lists them with Bring back), so it is
+        not offered for quarantine again while it only turned up unnamed. Nothing on the firewall changes."""
+        from pazuzu_core import quarantine
+        d = d if isinstance(d, dict) else {}
+        try:
+            mac = quarantine.clean_mac(d.get("mac"))
+        except ValueError as exc:
+            raise WizardError(str(exc))
+        got = self._ignored_offers()
+        got[self.MINE + mac] = {"name": str(d.get("name") or mac)[:60], "kind": "mine", "proto": "", "dport": "",
+                                "at": int(time.time())}
+        self._save_ignored(got)
+        self._change_note("newcomer-mine", "done")
+        return {"mine": mac, "lines": [str(d.get("name") or mac)[:60] + " is yours: it is not offered for quarantine again."]}
 
     def quarantine_state(self) -> dict:
         """{"macs": [...], "ready": bool, "why"}. Reads only."""
@@ -6888,6 +7348,217 @@ class Wizard:
             return [out], [f"{label} is out of quarantine and back to its network's normal rules."]
 
         return self._engine_job("quarantine", run)
+
+    def resolve_itself_state(self) -> dict:
+        """BUILD 587: {"members": [...], "ready": bool, "why"}: the devices the DNS and time redirects leave out. Reads only."""
+        getter = self._api_getter()
+        if getter is None:
+            return {"members": [], "ready": False, "why": "Not signed in to the firewall yet."}
+        try:
+            rows = (getter("/api/firewall/alias/search_item?rowCount=-1&searchPhrase=" + dns_guard.RESOLVES_ITSELF) or {}).get("rows") or []
+        except Exception as exc:  # noqa: BLE001
+            return {"members": [], "ready": False, "why": "The list could not be read: " + _plain_firewall(exc)}
+        row = next((r for r in rows if isinstance(r, dict) and r.get("name") == dns_guard.RESOLVES_ITSELF), None)
+        ready = we.probe_ready(self._probe, we.CAPS["resolve_alias"])[0] and self._can_change()
+        members = [m for m in dns_guard.members_in(row.get("content")) if m != dns_guard.SEED] if row else []
+        return {"members": members, "ready": ready, "why": ""}
+
+    def resolve_itself(self, d) -> dict:
+        """BUILD 587: "Let it resolve on its own": put one device (by MAC) on the PZ_resolves_itself list, so the DNS and
+        time redirects leave it alone (a second firewall, a filter box). `off` takes it off again. One passkey."""
+        from pazuzu_core import block_allow as ba, quarantine
+        d = d if isinstance(d, dict) else {}
+        try:
+            mac = quarantine.clean_mac(d.get("mac"))
+        except ValueError as exc:
+            raise WizardError(str(exc))
+        label = re.sub(r"[^\w .:()'-]", "", str(d.get("name") or ""))[:40].strip() or mac
+        off = bool(d.get("off"))
+        member = ba.dev_alias(mac)
+
+        def run(engine, gate):
+            row = engine._one_row(we.CAPS["resolve_alias"], dns_guard.RESOLVES_ITSELF)
+            have = dns_guard.members_in(row.get("content")) if row else []
+            if off:
+                if member not in have:
+                    return [], [f"{label} was not on the list."]
+                keep = [m for m in have if m != member] or [dns_guard.SEED]
+                out = engine.change_text("resolve_alias", dns_guard.RESOLVES_ITSELF, "content", "\n".join(keep), gate,
+                                         say=f"Send {label}'s DNS and time to the firewall again")
+                return [out], [f"{label}'s DNS and time go to the firewall again."]
+            if member in have:
+                return [], [f"{label} already resolves on its own."]
+            head = [f"Let {label} ({mac}) resolve names on its own", "Its DNS and time are no longer sent to the firewall"]
+            plans = []
+            if not engine.exists("dev_alias", member):
+                plans.append(engine.build("dev_alias", ba.dev_alias_values(mac, label)))
+            if row is None:
+                plans.append(engine.build("resolve_alias", dns_guard.alias_values([member])))
+                outs = engine.apply_many(plans, lambda dg, ln: gate(dg, head + list(ln)))
+            else:
+                # BUILD 589 (independent check, 3 Dec): the device's own list is made first, then put on
+                # PZ_resolves_itself; the firewall takes only an existing alias as a member, and Undo, which runs in
+                # reverse, takes it off the list before it deletes it. One passkey covers both, and its screen says so.
+                content = "\n".join([m for m in have if m != dns_guard.SEED] + [member])
+                if plans:
+                    outs = engine.apply_many(plans, lambda dg, ln: gate(dg, head + list(ln) +
+                                                                        [f"Then put {member} on {dns_guard.RESOLVES_ITSELF}"]))
+                    outs += [engine.change_text("resolve_alias", dns_guard.RESOLVES_ITSELF, "content", content,
+                                                lambda dg, ln: True, say=head[0])]     # approved above, with the rest
+                else:
+                    outs = [engine.change_text("resolve_alias", dns_guard.RESOLVES_ITSELF, "content", content, gate,
+                                               say=head[0])]
+            return outs, [f"{label} now resolves names on its own; the redirects leave it alone.",
+                          "A redirect made before this build gets the exception on Finish getting to Happy."]
+
+        return self._engine_job("resolve_itself", run)
+
+    def trusted_monitor_state(self) -> dict:
+        """BUILD 592: {"macs": [...], "ready": bool, "why"}: the devices with all three trusted-monitor rules. Reads only."""
+        from pazuzu_core import trusted_monitor as tm
+        getter = self._api_getter()
+        if getter is None:
+            return {"macs": [], "ready": False, "why": "Not signed in to the firewall yet."}
+        try:
+            rows = (getter("/api/firewall/filter/search_rule?rowCount=-1&searchPhrase=Pazuzu%3A%20trusted%20monitor") or {}).get("rows") or []
+        except Exception as exc:  # noqa: BLE001
+            return {"macs": [], "ready": False, "why": "The rules could not be read: " + _plain_firewall(exc)}
+        got = tm.monitors([r.get("description") for r in rows if isinstance(r, dict)])
+        ready = (we.probe_ready(self._probe, we.CAPS["fw_rule"])[0] and we.probe_ready(self._probe, we.CAPS["resolve_alias"])[0]
+                 and self._can_change())
+        return {"macs": sorted(m for m, kinds in got.items() if set(kinds) == set(tm.KINDS)),
+                "part": sorted(m for m, kinds in got.items() if set(kinds) != set(tm.KINDS)), "ready": ready, "why": "",
+                "page": self._monitor_page(), "watch": self._watch_state()}
+
+    def _watch_state(self) -> dict:
+        """Plugin 0.7.45: Watch on the screens. {"can", "on", "host", "path", "read", "why"}. Reads only."""
+        box = self._acts.source.box if getattr(self, "_acts", None) is not None else None
+        if box is None or not self._box_up() or not box.can("watch"):
+            return {"can": False, "on": False, "host": "", "path": "", "why": "This needs the Pazuzu plugin, version 0.7.45 or newer."}
+        got = box.watch_status()
+        if got is None:
+            return {"can": False, "on": False, "host": "", "path": "", "why": "The plugin did not say."}
+        return {"can": True, "on": bool(got.get("on")), "host": str(got.get("host") or ""), "path": str(got.get("path") or ""),
+                "read": bool(got.get("read")), "why": str(got.get("why") or "")}
+
+    def watch_change(self, d) -> dict:
+        """BUILD 594 / plugin 0.7.45 (the maintainer, 4 Dec 2026: "full", "lets do it"): Watch on every Hanbi screen. On: the box
+        reads one plain-names file from a trusted monitor at home, once a minute, and shows it as a page. One passkey."""
+        from pazuzu_core.passkey_gate import plan_digest
+        d = d if isinstance(d, dict) else {}
+        on = d.get("on")
+        if not isinstance(on, bool):
+            raise WizardError("That was not understood.")
+        host, path = str(d.get("host") or "").strip(), str(d.get("path") or "").strip()
+        try:                                             # the plugin checks both again (watch.py); this is for the words
+            addr = ipaddress.ip_address(host)
+            home = addr.version == 4 and any(addr in ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+        except ValueError:
+            home = False
+        if on and not home:
+            raise WizardError("Give the monitoring server's address on your home network, like 192.168.1.20.")
+        if on and (not re.match(r"^/[A-Za-z0-9._/-]{1,120}$", path) or ".." in path):
+            raise WizardError("Give the file's path on the monitoring server, starting with a slash.")
+        if not self._can_change():
+            raise WizardError("Register your passkey first.")
+        st = self._watch_state()
+        if not st["can"]:
+            raise WizardError(st["why"])
+        box = self._acts.source.box
+
+        def work() -> dict:
+            lines = ([f"Show what the monitoring server at {host} sees on the Hanbi screens (a page called Watch)",
+                      f"The firewall reads http://{host}{path} once a minute; nothing is sent to it",
+                      "Only if that device is a trusted monitor. Plain names only, and nothing it says changes the firewall"]
+                     if on else ["Take the Watch page off the Hanbi screens", "The firewall stops reading the monitoring server's file"])
+            if not self.window_gate(plan_digest("watch", {"on": "1" if on else "0", "host": host, "path": path}), lines):
+                raise WizardError("Not approved with a passkey. Nothing was changed.")
+            try:
+                got = box.watch_set(on, host, path)
+            except Exception as exc:
+                raise WizardError("The plugin did not answer: " + _plain_firewall(exc))
+            if not got.get("ok"):
+                raise WizardError(str(got.get("error") or "The plugin did not do it."))
+            return {"lines": ["Watch is on. The page appears on the screens within a minute or two."] if on else
+                             ["Watch is off."], "can_undo": False}
+
+        return self._start("watch", work)
+
+    def _monitor_page(self) -> dict:
+        """Plugin 0.7.44: the page a trusted monitor reads on the box (/monitor.json). {"can", "on", "why"}. Reads only."""
+        box = self._acts.source.box if getattr(self, "_acts", None) is not None else None
+        if box is None or not self._box_up() or not box.can("monitor"):
+            return {"can": False, "on": False, "why": "This needs the Pazuzu plugin, version 0.7.44 or newer."}
+        got = box.monitor_status()
+        if got is None:
+            return {"can": False, "on": False, "why": "The plugin did not say."}
+        return {"can": True, "on": bool(got.get("on")), "why": ""}
+
+    def monitor_page(self, d) -> dict:
+        """BUILD 593 / plugin 0.7.44 (the maintainer, 4 Dec 2026: "a. yes"): switch the box's monitoring page on or off. Off is
+        how it starts. On, only a trusted monitor can read it, and it holds no secret and names no device. One passkey."""
+        from pazuzu_core.passkey_gate import plan_digest
+        d = d if isinstance(d, dict) else {}
+        on = d.get("on")
+        if not isinstance(on, bool):
+            raise WizardError("That was not understood.")
+        if not self._can_change():
+            raise WizardError("Register your passkey first.")
+        page = self._monitor_page()
+        if not page["can"]:
+            raise WizardError(page["why"])
+        box = self._acts.source.box
+
+        def work() -> dict:
+            lines = (["Switch on the firewall's monitoring page (/monitor.json on the box)",
+                      "Only a trusted monitor can read it; everyone else is told it is not there",
+                      "It says whether settings drifted, which services are down, each gateway's loss and delay, and "
+                      "the versions. No secret, no device, no address"] if on else
+                     ["Switch off the firewall's monitoring page", "A monitoring server reading it will report it gone"])
+            if not self.window_gate(plan_digest("monitor-page", {"on": "1" if on else "0"}), lines):
+                raise WizardError("Not approved with a passkey. Nothing was changed.")
+            try:
+                got = box.monitor_set(on)
+            except Exception as exc:
+                raise WizardError("The plugin did not answer: " + _plain_firewall(exc))
+            if not got.get("ok"):
+                raise WizardError(str(got.get("error") or "The plugin did not do it."))
+            return {"lines": ["The monitoring page is on. A trusted monitor reads it with check_pazuzu."] if on else
+                             ["The monitoring page is off."], "can_undo": False}
+
+        return self._start("monitor_page", work)
+
+    def trusted_monitor(self, d) -> dict:
+        """BUILD 592 (the maintainer, 4 Dec 2026: "b. yes"): "Trusted monitor" on the Devices table. One device (by MAC) may ping
+        the internet, ask an outside time server and ask one outside resolver, each its own visible rule on its port;
+        the DNS and time redirects leave it alone. `off` takes all of it back. One passkey."""
+        from pazuzu_core import quarantine, trusted_monitor as tm
+        d = d if isinstance(d, dict) else {}
+        try:
+            mac = quarantine.clean_mac(d.get("mac"))
+        except ValueError as exc:
+            raise WizardError(str(exc))
+        label = re.sub(r"[^\w .:()'-]", "", str(d.get("name") or ""))[:40].strip() or mac
+        off = bool(d.get("off"))
+        device = ""
+        if not off:
+            try:        # the port comes from the box's own client list, never from the page
+                st = (self._acts.source.box.read() or {}).get("status") if (self._acts is not None and self._box_up()) else {}
+            except Exception:
+                st = {}
+            device = next((str(c.get("iface") or "") for c in (st or {}).get("clients") or []
+                           if isinstance(c, dict) and str(c.get("mac") or "").lower() == mac), "")
+            if not device:
+                raise WizardError("Pazuzu does not know which port that device is on yet (the box plugin lists it once "
+                                  "it has seen the device). Try again in a minute.")
+            wan = (((self.status().get("zones") or {}).get("assignments") or {}).get("wan") or {}).get("device")
+            if device == wan:
+                raise WizardError("That device is on the internet side. A trusted monitor is a device inside your home.")
+
+        def run(engine, gate):
+            return tm.turn_off(engine, gate, mac, label) if off else tm.turn_on(engine, gate, mac, label, device)
+
+        return self._engine_job("trusted_monitor", run)
 
     # -- a tap on the box's screen asks for a change (hanbi_box/asks.py); it is approved here, with the passkey
     def box_ask(self) -> dict | None:
@@ -7541,6 +8212,25 @@ class Wizard:
         cant = [c for c in (self._recall("wifi_cannot_host") or []) if isinstance(c, str)]
         return not names or any(n not in cant for n in names)
 
+    def _report_unaddressed(self) -> bool:
+        """BUILD 604 (the maintainer, 15 Dec 2026, a test box: "didnt see nag to set up email"): the box's report is not e-mailed to
+        anyone, so its alerts (the Wi-Fi backup, a service down) reach no one. Asked of the plugin at most every ten
+        minutes; False when the plugin cannot say."""
+        now = time.monotonic()
+        last = getattr(self, "_report_looked", None)
+        if last is not None and now - last[0] < 600:
+            return last[1]
+        bad = False
+        try:
+            if self._box_up():
+                got = self._acts.source.box.report_status()
+                s = got.get("settings") if isinstance(got, dict) else None
+                bad = isinstance(s, dict) and not (s.get("enabled") and str(s.get("to") or "").strip())
+        except Exception:  # noqa: BLE001
+            bad = False
+        self._report_looked = (now, bad)
+        return bad
+
     def _root_factory(self) -> bool:
         """Root still on the factory password, as the plugin reads it on the firewall. Asked at most every two minutes."""
         now = time.monotonic()
@@ -7635,6 +8325,15 @@ class Wizard:
         except Exception:  # noqa: BLE001 - the bars go on without it
             cloud = None
         words = dict(iot_cloud.PORTS)
+        words.update(dict(iot_cloud.HOME_PORTS))                 # BUILD 595: say what 993 or 5223 is, too
+        home_ok = False                                          # BUILD 595: the everyday ports' rule is on the firewall
+        try:
+            hrows = (getter("/api/firewall/filter/search_rule?rowCount=-1&searchPhrase=" + "everyday%20ports") or {}).get("rows") or [] if getter else []
+            home_ok = any(isinstance(r, dict) and str(r.get("description") or "") == iot_cloud.RULE_HOME
+                          and str(r.get("enabled", "1")) not in ("0", "false") for r in hrows)
+        except Exception:  # noqa: BLE001
+            home_ok = False
+        home_ports = {p for p, _w in iot_cloud.HOME_PORTS}
 
         def on_iot(ip):
             try:
@@ -7708,11 +8407,74 @@ class Wizard:
                     continue                                         # its live-video offer covers this
                 if proto == "tcp" and on_iot(r.get("src")) and (dport in gaps or dport in cloud["listed"]):
                     continue                                         # the smart devices' list covers it (BUILD 492)
+                if proto == "tcp" and dport in home_ports and home_ok and not on_iot(r.get("src")):
+                    continue                                         # the everyday ports' rule covers it (BUILD 595)
+                tip = ba.advice(proto, dport)                    # BUILD 595: what the port is for, and what we'd do
                 out.append({"text": f"{name} keeps asking the internet on {proto.upper()} port {dport}{port_words(proto, dport)} "
-                                    f"({r['count']} times, blocked). Its app probably shows it offline. Let it, to the internet only?",
+                                    f"({r['count']} times, blocked). " + (tip + " " if tip else "Its app probably shows it offline. ")
+                                    + "Let it, to the internet only?",
                             "label": "Allow it", "allow": {"src": r["src"], "proto": proto, "dport": dport, "device": iface,
                                                            "kind": "out", "mac": mac, "name": name}})
         return out[:6]
+
+    # -- "Keep it on purpose" on a drift a person's own rule causes (BUILD 595): kept on this PC, like Ignore below
+    ACCEPTED_FILE = "accepted_drift.json"
+
+    def _accepted_drift(self) -> dict:
+        try:
+            got = json.loads((self.key_dir / self.ACCEPTED_FILE).read_text(encoding="utf-8"))
+            return got if isinstance(got, dict) else {}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    CHANGES_FILE, TREND_FILE = "changes.json", "happiness_trend.json"
+    CHANGES_KEPT = 40
+
+    def _load_json(self, name: str, default):
+        try:
+            got = json.loads((self.key_dir / name).read_text(encoding="utf-8"))
+            return got if isinstance(got, type(default)) else default
+        except (OSError, ValueError, AttributeError):
+            return default
+
+    def _change_note(self, kind: str, state, origin: str = "manager") -> None:
+        """BUILD 598: one line per finished change, kept on this PC, for the Home's "What changed". Never a detail:
+        what it was, when, whether it worked, and who started it (the manager or the setup)."""
+        try:
+            words = CHANGE_WORDS.get(kind)
+            if words is None and str(kind).startswith("stage-"):
+                words = "A baseline stage switched on"
+            if words is None:
+                return
+            rows = self._load_json(self.CHANGES_FILE, [])
+            rows.append({"at": int(time.time()), "what": words, "ok": state == "done", "by": str(origin or "manager")[:12]})
+            self._save_json(self.CHANGES_FILE, rows[-self.CHANGES_KEPT:])
+        except Exception:  # noqa: BLE001 - a note that cannot be kept never stops a job
+            pass
+
+    def _blocking(self) -> dict:
+        """BUILD 598: is Pazuzu's blocking on, or paused (with the seconds left before it comes back by itself)?
+        {"state": "on" | "paused" | "na", "seconds_left": n}. "na": Pazuzu has not switched the stock rules off yet."""
+        try:
+            g = self._guard()
+            label = str(g.get("label") or "")
+            if g.get("active") and label.startswith(("shields:", "pause:")):
+                return {"state": "paused", "seconds_left": g.get("seconds_left")}
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            st = self._acts.source.state(None) if getattr(self, "_acts", None) is not None else {}
+            level = str((st.get("shield") or {}).get("level") or "na")
+        except Exception:  # noqa: BLE001
+            level = "na"
+        return {"state": "paused" if level == "off" else "on" if level == "on" else "na", "seconds_left": None}
+
+    def _save_json(self, name: str, got: dict) -> None:
+        try:
+            self.key_dir.mkdir(parents=True, exist_ok=True)
+            (self.key_dir / name).write_text(json.dumps(got, indent=1, sort_keys=True), encoding="utf-8")
+        except OSError:
+            raise WizardError("Could not save that.")
 
     # -- Ignore on an offer (BUILD 434): kept on this PC by device and port; the bar leaves and stays away
     IGNORED_FILE = "ignored_offers.json"
@@ -8149,6 +8911,9 @@ class Wizard:
         self._vpn_already_there()
         if not self._recall("vpn_instance"):
             out.append({"text": "The VPN is not set up yet.", "view": "vpn", "label": "Set it up"})
+        if self._report_unaddressed():
+            out.append({"text": "The daily report and the firewall's alerts have nowhere to go: no e-mail address is set.",
+                        "view": "report", "label": "Set it up"})
         root = self._root_factory()
         if root:
             out.insert(0, {"text": "Critical: root still has OPNsense's factory password. Anyone who knows it can take the "
@@ -8363,6 +9128,13 @@ class Wizard:
                     codes = sorted({c for c in re.split(r"[\s,;]+", str(r.get("content") or "")) if re.fullmatch(r"[A-Z]{2}", c)})
                     got = {"alias": str(r.get("name")), "codes": codes, "ours": str(r.get("name")) == country_block.ALIAS,
                            "enabled": str(r.get("enabled", "1")) == "1"}
+                    # BUILD 603 (a test box, 15 Dec 2026: the block "took one press" and blocked nothing): whether the
+                    # firewall holds any country ranges, so the card can ask for their source.
+                    try:
+                        from pazuzu_core import service_reads
+                        got["ranges"] = service_reads.geoip_ranges(getter(service_reads.GEOIP))
+                    except Exception:  # noqa: BLE001 - unknown stays None and asks nothing
+                        got["ranges"] = None
             except Exception:  # noqa: BLE001 - reading only; the card then works from this device's own record
                 got = None
         self._country_fw = (now, got)
@@ -8675,7 +9447,7 @@ class Wizard:
                             "Stateful: the device still starts nothing toward your home network"]
                 else:
                     vals = ba.keep_values(kind, iface, mac, proto, dport)
-                    head = ([f"Let {who} ({mac}) send any UDP to the internet (live video)", "Never to your home networks"]
+                    head = ([f"Let {who} ({mac}) send UDP to the internet (live video), all but DNS, time and QUIC", "Never to your home networks"]
                             if kind == "udp" else
                             [f"Let {who} ({mac}) use {proto.upper()} port {dport}, to the internet only", "Never to your home networks"])
                 if engine.exists("fw_rule", vals["description"]):
@@ -8683,6 +9455,8 @@ class Wizard:
                 plans = []
                 if not engine.exists("dev_alias", ba.dev_alias(mac)):
                     plans.append(engine.build("dev_alias", ba.dev_alias_values(mac, who)))
+                if kind == "udp" and not engine.exists("cloud_alias", ba.UDP_OPEN):     # BUILD 612: the port list it names
+                    plans.append(engine.build("cloud_alias", ba.udp_open_alias_values()))
                 plans.append(engine.build("fw_rule", vals))
                 outs = engine.apply_many(plans, lambda dg, ln: gate(dg, head + list(ln)))
                 said = {"out": f"{who} may now use {proto.upper()} port {dport}, to the internet only.",
@@ -10506,6 +11280,24 @@ class ManagerActions:
     def quarantine_release(self, d):
         return self._call(self.w.quarantine_release, d)
 
+    def resolve_itself_state(self):
+        return self._call(self.w.resolve_itself_state)
+
+    def resolve_itself(self, d):
+        return self._call(self.w.resolve_itself, d)
+
+    def trusted_monitor_state(self):
+        return self._call(self.w.trusted_monitor_state)
+
+    def trusted_monitor(self, d):
+        return self._call(self.w.trusted_monitor, d)
+
+    def monitor_page(self, d):
+        return self._call(self.w.monitor_page, d)
+
+    def watch_change(self, d):
+        return self._call(self.w.watch_change, d)
+
     def levels_state(self):
         return self._call(self.w.levels_state)
 
@@ -10541,6 +11333,9 @@ class ManagerActions:
 
     def forwards_name(self, d):
         return self._call(self.w.forwards_name, d)
+
+    def split_dns_change(self, d):              # BUILD 591: names inside the house keep their other records
+        return self._call(self.w.split_dns_change, d)
 
     def telemetry_change(self, d):
         return self._call(self.w.telemetry_change, d)
@@ -10943,7 +11738,7 @@ def plugin_present() -> bool:
         return importlib.util.find_spec("hanbi_box") is not None
     except (ImportError, ValueError):
         return False
-BUILD = 584
+BUILD = 612
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -11057,8 +11852,6 @@ const BETA1_WORDS=[
   ['or skip and set zones up any time in the manager','or skip and set zones up later by running this setup again'],
   ['Zones with no port of their own (Smart devices, Guests, KidsNet) are set up in the manager.','Zones with no port of their own (Smart devices, Guests, KidsNet) are set up by running this setup again.'],   // BUILD 577: the Ports card
   ['you can set zones up any time in the manager','you can set zones up later by running this setup again'],
-  ['on an OpenWrt access point, the manager’s Wi-Fi section tags it for you after setup','on an OpenWrt access point, read it in the card above and this setup tags it for you'],
-  ['and the manager flags the network as not-done until you scramble','and the network counts as not done until you scramble'],
   ['so it’s done from the manager with a reconnect, never silently here','so that waits for the manager in beta 2, and is never done silently here'],
   ['You will be reminded at the top of the manager until it is set up.','You can set it up later by running this setup again.'],
   ['the manager switches it on once it can read the setting back','the Switch protection on step switches it on'],
@@ -11218,6 +12011,7 @@ function rail(at, direct){
   const mg=el('button','Open the manager','quiet'); mg.id='rail-manager'; mg.title='Opens the manager in its own tab. This page keeps running.';
   if(!ui.managerReady){ mg.disabled=true; mg.title='Sign in to the firewall and put the plugin on first; the manager needs both.'; }   // BUILD 468
   if(!ui.managerOpen){ mg.disabled=true; mg.textContent='The manager: beta 2'; mg.title='The manager comes in beta 2. Beta 1 is this setup: run it again any time.'; }   // BUILD 493
+  if(ui.managerLook && ui.managerReady){ mg.textContent='Open the manager (look only)'; mg.title='Testing: this device is not linked to the plugin, so it only looks. Changes are made from the device that is.'; }   // BUILD 599
   if(ui.phone) mg.hidden=true;      // BUILD 477: the manager window is the PC's; on the phone it opened localhost
   mg.onclick=()=>{ const w=openBlank(); openManagerNow(w).catch(e=>{ if(w) try{ w.close(); }catch(x){} fail(e); }); };
   r.append(mg);
@@ -11297,6 +12091,20 @@ function fold(title, ...nodes){
   nodes.filter(Boolean).forEach(n=>d.append(n));
   return d;
 }
+// BUILD 607 (the maintainer, the prototype, 16 Dec 2026: "2 of 9 could all disappear when done ... all can declutter when
+// addressed"): a card whose job is done becomes one line with a tick, the card itself one tap away. Its data- marks stay.
+function settle(card, line, key){
+  const d=el('details',undefined,'card fold'); d.dataset.fold='1'; d.dataset.settled='1';
+  Object.keys(card.dataset).forEach(k=>{ d.dataset[k]=card.dataset[k]; });
+  ui.folds=ui.folds||{}; const id='done:'+(key||line);
+  d.open=!!ui.folds[id];
+  const sm=el('summary','\u2713 '+line); sm.addEventListener('click',()=>{ ui.folds[id]=!d.open; });
+  d.addEventListener('toggle',()=>{ ui.folds[id]=d.open; });
+  d.append(sm);
+  [...card.childNodes].forEach((n,i)=>{ if(!(i===0 && n.tagName==='H2')) d.append(n); });
+  if(card.parentNode) card.replaceWith(d);
+  return d;
+}
 // One plain line under a decision: what the choice means in everyday words, so nobody is left guessing.
 function means(text){ const p=el('p',undefined,'mut means'); p.append(el('strong','What this means: '), document.createTextNode(nopk(text))); return p; }
 // A step Pazuzu cannot do for the person yet: plain steps, a link to the firewall's own page, a way to say it is done.
@@ -11337,10 +12145,8 @@ async function kidsCard(body, st){
   if(!k || k.offered===false) return;          // BUILD 539: a copy without KidsNet offers none
   const c=el('div',undefined,'card'); c.dataset.kids='1'; c.append(el('h2','KidsNet'));
   const s=k.state||{};
-  if(!s.built){
-    c.append(el('p','Optional. A network for the kids\u2019 devices: a family DNS service filters what they can look up, and they reach the web and nothing in your home. To build one, pick a home for KidsNet in the list above and press Set these up; its filter is then chosen here.','mut'));
-    if(k.why) c.append(el('p',k.why,'mut'));
-    body.append(c); return; }
+  if(!s.built) return;      // BUILD 605 (the maintainer, 15 Dec 2026: "confusing choice on kidsnet before there are any actions"): it is a zone below until it has a network
+
   const cur=(k.choices||[]).find(x=>x.id===s.provider);
   c.append(el('p', s.done ? 'KidsNet is filtered by '+(cur?cur.name:'its family DNS service')+'. Every lookup a device there makes goes to it, whatever DNS server the device is set to.'
     : 'KidsNet has its network. Pick the family DNS service that filters it. Every lookup a device there makes is sent to it, whatever DNS server the device is set to; your home and guest networks keep the firewall\u2019s own DNS.'));
@@ -11366,9 +12172,19 @@ function writeResult(st, kinds){
   const j=st.job; if(!j || !j.kind || !j.kind.startsWith('write-') || j.state!=='done') return null;
   if(kinds && kinds.indexOf(j.kind)<0) return null;
   const c=el('div',undefined,'card'); c.append(el('h2', j.kind==='write-undo'?'Taken back':(j.result&&j.result.info?'Already on the firewall':'Done on the firewall')));
+  // BUILD 605 (the maintainer, 15 Dec 2026: it "does things without really saying what"): what was done, before how it was checked
+  const WHAT={'write-ddns':'Your home\u2019s name is saved on the firewall, which keeps it pointed at your home.','write-vpn':'The VPN is set up on the firewall.','write-peer':'This phone or computer is added to the VPN.','write-kids-net':'KidsNet\u2019s filter is set.','write-user':'Your own admin sign-in is made.'};
+  if(WHAT[j.kind] && j.kind!=='write-undo') c.append(el('p',WHAT[j.kind]));
   // BUILD 525: a job that saves several settings said "Saved / Read it back / Applied" once for each; each is said once, with how many
-  const seen=new Map(); (j.lines||[]).forEach(t=>seen.set(t,(seen.get(t)||0)+1));
-  const ul=el('ul'); seen.forEach((n,t)=>ul.append(el('li', n>1 ? String(t).replace(/\.\s*$/,'')+', '+n+' times.' : t))); c.append(ul);
+  // BUILD 607 (the maintainer, the prototype, 16 Dec 2026: "5 times?"): that read like five tries. The three checks every setting gets
+  // are one sentence about all of them; anything else the job said is listed as before.
+  const all=(j.lines||[]).map(String), cnt=t=>all.filter(x=>x===t).length;
+  const SAVED='Saved on the firewall.', READ='Read it back and it matches.', APPLIED='Applied.';
+  const n=cnt(SAVED), r=cnt(READ), a=cnt(APPLIED);
+  const seen=new Map(); all.filter(t=>t!==SAVED && t!==READ && t!==APPLIED).forEach(t=>seen.set(t,(seen.get(t)||0)+1));
+  const ul=el('ul');
+  if(n) ul.append(el('li', (n===1 ? 'Saved' : 'All '+n+' settings saved')+(r===n ? ', read back to check '+(n===1?'(it matches)':'(each matches)') : '')+(a ? (a===n||n===1 ? ', and applied.' : ', and '+a+' applied.') : '.')));
+  seen.forEach((k,t)=>ul.append(el('li', k>1 ? String(t).replace(/\.\s*$/,'')+', '+k+' times.' : t))); c.append(ul);
   if(j.kind!=='write-undo' && j.result && j.result.can_undo){
     const u=el('button','Undo this','quiet'); u.onclick=()=>act(u, async()=>{ await post('/api/write/undo',{}); });
     c.append(el('p','Undo removes only what Pazuzu just added, and needs no passkey.','mut'), u); }
@@ -11390,7 +12206,7 @@ async function refresh(){
   showApproval(pk, st);
   const wn=document.getElementById('winnote'); if(wn){ const w=(st.light?{}:st.window)||{}; wn.textContent = w.active ? 'Your passkey is open for '+Math.floor(w.seconds_left/60)+':'+String(w.seconds_left%60).padStart(2,'0')+'. Changes in that time need no new touch (switching root off always asks).' : ''; wn.hidden=!w.active; }
   const host=$('body'); host.className=''; const body=document.createElement('div'); host.replaceChildren(body); document.body.removeAttribute('data-level');
-  ui.light=!!st.light; pzLight=ui.light; ui.phone=!!st.phone; ui.managerReady=!!st.manager_ready; ui.managerOpen=st.manager_open!==false; ui.pluginOffered=st.plugin_offered!==false;
+  ui.light=!!st.light; pzLight=ui.light; ui.phone=!!st.phone; ui.managerReady=!!st.manager_ready; ui.managerOpen=st.manager_open!==false; ui.managerLook=!!st.manager_look; ui.pluginOffered=st.plugin_offered!==false;
   { const lv=document.getElementById('live'); if(lv) lv.hidden=!!ui.phone; }   // BUILD 477: the request log is for the PC
   earlyPlugin(body);                         // BUILD 485: the box's software, brought up to date before anything else
   if(st.platform && st.platform!==ui.platform){ ui.platform=st.platform; applyBrand(); }   // BUILD 480: it had been swallowed by the comment above
@@ -11498,7 +12314,7 @@ const STEP_MARK={pending:'○', attempted:'…', applied:'✓', undone:'↩', un
 // it has been at it, counted from when this page first saw it.
 const JOB_WORDS={
   'write-zone-vlans':'Making the Smart devices and Guest networks on your Hanbi, then the Wi-Fi on your access point. Its Wi-Fi restarts: about a minute. Your phone drops off the old Wi-Fi while it does; join the new one when it appears, and this page carries on by itself.',
-  'write-zone-vlans:pc':'Setting up the networks on the firewall: each port or VLAN, its addresses, and who hands them out. About a minute.',
+  'write-zone-vlans:pc':'Setting up the networks on the firewall: each port or VLAN, its addresses, and who hands them out. A few seconds; an access point after that takes about a minute, since its network restarts.',
   'ap-join':'Joining the access point\u2019s Wi-Fi with a spare radio on the firewall, then waiting for it to hand the firewall an address. Up to two minutes.',
   'shield-levels':'Switching on the block lists, the ad lists and packet inspection. The lists download now, which can take a few minutes.',
   'happy-finish':'Encrypted lookups, each network\u2019s DNS and time sent to the firewall, the lists refreshed nightly.',
@@ -11516,7 +12332,9 @@ function busyLines(job){
   { let w=(!ui.phone && JOB_WORDS[job.kind+':pc']) || JOB_WORDS[job.kind]; if(w) c.append(el('p',w)); }   // BUILD 514: a PC's setup has no Hanbi and may have no access point
   if(ui.phone && job.kind==='write-zone-vlans'){ const nm=ui.hw&&ui.hw.plan&&ui.hw.plan.names&&ui.hw.plan.names.trusted; if(nm) c.append(el('p','The new home Wi-Fi is called '+nm+'. Its password is on the next page, and on the Hanbi\u2019s screen.','mut')); }   // BUILD 574
   // the lines themselves only where they are written for a person (your admin's steps); the others are for the log
-  const last=job.kind==='write-admin-finish' ? (job.lines||[]).filter(t=>t && String(t).trim()).slice(-3) : [];
+  // BUILD 610 (the maintainer: "over a minute for the AP?"): the access point's own steps, as they happen
+  const last=job.kind==='write-admin-finish' ? (job.lines||[]).filter(t=>t && String(t).trim()).slice(-3)
+    : job.kind==='write-zone-vlans' ? (job.lines||[]).filter(t=>/^Access point: /.test(String(t))).slice(-3) : [];
   if(last.length){ const ul=el('ul'); last.forEach(t=>ul.append(el('li',String(t)))); c.append(ul); }
   c.append(el('p','Still working, '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0')+'. This page carries on by itself.','mut'));
   return c;
@@ -11955,7 +12773,11 @@ function countryCard(body, st){
   if(editing && !ui.ccOpen){
     const s=el('div',undefined,'card'); s.append(el('h2','Block countries'));
     const names=new Map(cb.countries.map(x=>[x.code,x.name]));
-    s.append(el('p',(cb.saved.length?cb.saved.length+' blocked: '+cb.saved.map(c=>names.get(c)||c).join(', ')+'.':'On your firewall ('+(fw?fw.alias:'')+'), list not read.'),'mut'));
+    // BUILD 603 (the maintainer, 15 Dec 2026: "wall of text"): the count, with the names folded away
+    s.append(el('p',(cb.saved.length?cb.saved.length+' countries blocked.':'On your firewall ('+(fw?fw.alias:'')+'), list not read.'),'mut'));
+    if(cb.saved.length){ const d=el('details'); d.append(el('summary','Show the list'), el('p',cb.saved.map(c=>names.get(c)||c).join(', ')+'.','mut')); s.append(d); }
+    // BUILD 603 (a test box, 15 Dec 2026: the block looked done and blocked nothing): no ranges on the firewall, so ask for their source here
+    if(fw && fw.ours && fw.ranges===0) s.append(geoSourceCard());
     const gg=writeGate(st,'geo_alias'), gg2=writeGate(st,'fw_rule');
     const ch=el('button','Change the list','quiet'); ch.onclick=()=>{ ui.ccOpen=true; ui.cc={sel:new Set(cb.saved), q:''}; refresh(); };
     const rm=el('button','Remove the country block','quiet'); rm.disabled=!(gg.ok&&gg2.ok);
@@ -11986,6 +12808,23 @@ function countryCard(body, st){
   c.append(q, list, note);
   if(!(g.ok&&g2.ok)) c.append(el('p',g.ok?g2.why:g.why,'mut'));
   c.append(go); paintList(); count(); body.append(c);
+}
+
+// BUILD 603: the country ranges' source, asked where the countries are picked. The link holds the person's own key: it
+// goes only to the firewall, inside the approved job, and is never shown or kept (geoip_set_start).
+const GEO_HOW=[['IPinfo Lite','Free and unlimited, no credit card. The easiest.',['Make a free IPinfo account.','In your IPinfo dashboard, open Downloads, pick the CSV format and find IPinfo Lite.','Press its copy-link button. The link holds your own token, so keep it private.']],
+  ['MaxMind','Free (GeoLite2), but the link is put together by hand.',['Make a free MaxMind account and a license key (answer no about geoipupdate).','Put the GeoLite2 Country CSV (zip) download link together from your key, following OPNsense\u2019s own MaxMind guide for your version.']],
+  ['IPLocate','Free account; set up from a third-party guide.',['Make a free IPLocate account.','In its Downloads, copy your link for \u201cIP to Country (GeoLite2-Compatible Format)\u201d. It holds your own key.']]];
+function geoSourceCard(){
+  const c=el('div');
+  c.append(el('p','Nothing is blocked yet: the firewall has no country ranges to block with. It needs a link to download them from, from a free account. Paste it here and the firewall loads the ranges, which takes a few minutes. The link goes only to the firewall.'));
+  const link=el('input'); link.type='password'; link.autocomplete='off'; link.spellcheck=false; link.placeholder='Paste the link you copied';
+  const go=el('button','Load the country ranges'); go.disabled=true;
+  link.oninput=()=>{ go.disabled=!link.value.trim(); };
+  go.onclick=()=>act(go, async()=>{ const v=link.value.trim(); link.value=''; await post('/api/geoip/set',{url:v}); });
+  const how=el('details'); how.append(el('summary','Where do I get a link?'));
+  GEO_HOW.forEach(([name,tag,steps])=>{ how.append(el('h3',name), el('p',tag,'mut')); const ol=el('ol'); steps.forEach(t=>ol.append(el('li',t))); how.append(ol); });
+  c.append(link, go, how); return c;
 }
 
 function gatewayCard(st){
@@ -12246,7 +13085,9 @@ function pluginCard(bs, title){
         el('p',(k.name?k.name+' · ':'')+(k.state==='same'?'the same key as last time':'the first time this device has seen its key')+'.'),
         el('div',k.key,'fp mono'),
         el('p',(k.state==='same'?'It matches what this device kept from the last install. ':'There was nothing to check a first key against, so it was trusted and is kept for next time. ')+'To check it yourself: the firewall\u2019s own console shows its Secure Shell fingerprints (the lines that start \u201cSSH:\u201d). Secure Shell is off again.','mut'));
-      pc.append(kc); }
+      // BUILD 605 (the maintainer, 15 Dec 2026: "why the key?"): kept for the next time, so a different box is noticed; folded,
+      // since nobody compares it at this point
+      pc.append(fold('who answered Secure Shell', kc)); }
     if(bs.page && !ui.phone){
       const pa=el('a','Open the plugin’s own page','btn'); pa.href=bs.page; pa.target='_blank'; pa.rel='noopener'; pa.dataset.pluginPage='1';
       pc.append(fold('the plugin’s own page', pa,
@@ -12263,6 +13104,25 @@ function pluginCard(bs, title){
     // goes under a fold; 2. the line comes first and the help for a line that ran and never connected comes after it;
     // 3. the buttons and the fold each get their own row.
     let into=pc;
+    if(bs.known_silent && !bs.aboard && bs.reset_seen && !bs.command){
+      // BUILD 608 (the maintainer, the prototype reset, 16 Dec 2026): the sign-in had to be made again, so the firewall was reset or
+      // reinstalled and there is nothing to start: say that, and put it on again (with no password to type when the
+      // sign-in took the factory one).
+      pc.dataset.knownSilent='1'; pc.dataset.resetSeen='1';
+      pc.append(el('p','This firewall was reset or reinstalled, so Pazuzu needs putting on again.'));
+    }
+    else if(bs.known_silent && !bs.aboard){
+      // BUILD 600 (a beta box, 15 Dec 2026): a plugin this device has spoken to here before, whose feed is silent, is started
+      // again, not put on again: a new install clears the phones' passkeys, the feed's key and its log.
+      pc.dataset.knownSilent='1';
+      pc.append(el('p','Pazuzu is on this firewall: this device has spoken to it here before. Its feed is not answering now, so it has most likely stopped.'));
+      pc.append(el('p','Don\u2019t put it on again: a new install clears the phones\u2019 passkeys, the feed\u2019s key and its log. Start it again instead, on the firewall\u2019s shell as root (or restart the firewall):','mut'));
+      const cmd='sh /usr/local/etc/rc.syshook.d/start/60-hanbi-box'; const cb=el('div',undefined,'scroll'); cb.append(el('code',cmd)); pc.append(cb); pc.append(copyButton(cmd));
+      pc.append(el('p','This page notices by itself when it answers.','mut'));
+      const dt=document.createElement('details'); dt.dataset.newInstall='1'; dt.open=!!bs.command||!!ui.newInstall; dt.addEventListener('toggle',()=>{ ui.newInstall=dt.open; });
+      { const sm=el('summary','The firewall was reset or reinstalled: put Pazuzu on again'); sm.addEventListener('click',()=>{ ui.newInstall=!dt.open; }); dt.append(sm); }
+      pc.append(dt); into=dt;
+    }
     if(bs.aboard){
       const ab=bs.aboard;
       pc.dataset.aboard='1';
@@ -12281,8 +13141,33 @@ function pluginCard(bs, title){
 // BUILD 551: the firewall's root password puts the plugin on, as the Pazuzu app does it. The line is the other way.
 function pluginRoot(pc, bs){
   const d=el('div'); d.dataset.rootInstall='1';
+  // BUILD 608: the sign-in just worked with the factory password, so it is used here too: one button. If root's password
+  // was changed since, the firewall turns it down and the field below opens with the reason.
+  const quick=!!bs.factory_pw && !/password|refused|denied|sign in/i.test(ui.jobErr||'');
+  if(quick){
+    d.dataset.rootQuick='1';
+    d.append(el('p','It still has its factory root password, which this device just signed in with, so there is nothing to type.'));
+    const one=el('button','Put Pazuzu on again'); one.dataset.rootDefault='1';
+    one.onclick=async()=>{ one.disabled=true; try{ await post('/api/box/root-install',{use_default:true}); }catch(e){ fail(e); } await refresh(); };
+    d.append(el('div',undefined,'btnrow')); d.lastChild.append(one);
+    d.append(el('p','Change root\u2019s factory password before this firewall goes online: the Admin step does it.','mut'));
+    pc.append(d);
+    const dt=document.createElement('details'); dt.dataset.lineToo='1'; dt.style.marginTop='12px'; dt.open=!!ui.lineToo; dt.addEventListener('toggle',()=>{ ui.lineToo=dt.open; });
+    { const sm=el('summary','Root\u2019s password was changed, or rather paste a line at the console?'); sm.addEventListener('click',()=>{ ui.lineToo=!dt.open; }); dt.append(sm); }
+    pc.append(dt);
+    const typed=el('div'); typed.dataset.rootInstall='1'; dt.append(typed);
+    return pluginRootTyped(typed, dt, bs);
+  }
   d.append(el('p','Type the firewall\u2019s root password, the one set when OPNsense was installed, and Pazuzu is put on for you. Nothing to type at the firewall.'));
   const ol=el('ol'); ['Signs in to the firewall as root.','Switches Secure Shell on for a moment, on your home network only.','Sends the plugin from this device, installs it and starts it.','Puts Secure Shell back as it was, and reads the setting back to make sure.'].forEach(t=>ol.append(el('li',t,'mut'))); d.append(ol);
+  rootTypedForm(d);
+  pc.append(d);
+  const dt=document.createElement('details'); dt.dataset.lineToo='1'; dt.style.marginTop='12px'; dt.open=!!bs.command||!!ui.lineToo; dt.addEventListener('toggle',()=>{ ui.lineToo=dt.open; });
+  { const sm=el('summary','Rather paste one line at the firewall\u2019s console?'); sm.addEventListener('click',()=>{ ui.lineToo=!dt.open; }); dt.append(sm); }
+  pc.append(dt);
+  return dt;
+}
+function rootTypedForm(d){
   const pw=el('input'); pw.type='password'; pw.autocomplete='off'; pw.maxLength=256; pw.placeholder='The firewall\u2019s root password'; pw.dataset.rootPw='1';
   const go=el('button','Put Pazuzu on this firewall'); go.dataset.rootGo='1';
   // BUILD 557: after "this is not the Secure Shell key ... last time", the person can say the firewall was reinstalled
@@ -12293,10 +13178,10 @@ function pluginRoot(pc, bs){
   pw.addEventListener('keydown',e=>{ if(e.key==='Enter') go.click(); });
   const row=el('div',undefined,'btnrow'); row.append(pw, go); d.append(row);
   d.append(el('p','The password is used for this once and is never kept. The plugin is checked against its fingerprint before it runs; this first install trusts this device, and later updates are only taken if they are signed.','mut'));
-  pc.append(d);
-  const dt=document.createElement('details'); dt.dataset.lineToo='1'; dt.style.marginTop='12px'; dt.open=!!bs.command||!!ui.lineToo; dt.addEventListener('toggle',()=>{ ui.lineToo=dt.open; });
-  { const sm=el('summary','Rather paste one line at the firewall\u2019s console?'); sm.addEventListener('click',()=>{ ui.lineToo=!dt.open; }); dt.append(sm); }
-  pc.append(dt);
+}
+function pluginRootTyped(typed, dt, bs){
+  rootTypedForm(typed);
+  typed.append(el('p','Or paste one line at the firewall\u2019s console:','mut'));
   return dt;
 }
 function pluginLine(pc, bs){
@@ -12349,6 +13234,7 @@ function earlyPlugin(body){
   if(ui.phone) return;
   if(!ui.early){ ui.early={state:'asking'};
     get('/api/plugin/state').then(ps=>{
+      if(ps && ps.open && ps.state==='behind' && ps.ask_first){ ui.early={state:'ask', to:ps.mine, from:ps.theirs}; return; }   // BUILD 612
       if(ps && ps.open && ps.state==='behind'){
         ui.early={state:'sending', to:ps.mine, from:ps.theirs}; refresh().catch(()=>{});
         return post('/api/plugin/update',{}).then(()=>{ ui.early={state:'done', to:ps.mine}; })
@@ -12358,6 +13244,11 @@ function earlyPlugin(body){
   }
   const e=ui.early; if(!e || e.state==='asking' || e.state==='quiet') return;
   const c=el('div',undefined,'card'); c.dataset.earlyPlugin=e.state;
+  if(e.state==='ask'){ c.append(el('h2','A newer plugin is ready'), el('p','From '+e.from+' to '+e.to+'. This firewall is already running, so Pazuzu asks first: the plugin restarts, and its screen and phone link drop for about a minute.','mut'));
+    const ub=el('button','Update the plugin'); ub.onclick=()=>{ ui.early={state:'sending', to:e.to, from:e.from}; refresh().catch(()=>{});
+      post('/api/plugin/update',{}).then(()=>{ ui.early={state:'done', to:e.to}; }).catch(x=>{ ui.early={state:'failed', why:String((x&&x.message)||x)}; }).finally(()=>refresh().catch(()=>{})); };
+    const later=el('button','Not now','quiet'); later.onclick=()=>{ ui.early={state:'quiet'}; refresh().catch(()=>{}); };
+    const row=el('div',undefined,'btnrow'); row.append(ub, later); c.append(row); body.append(c); return; }
   if(e.state==='sending') c.append(el('h2','Updating your box\u2019s software'), el('p','From '+e.from+' to '+e.to+'. About a minute: the box restarts its plugin by itself.','mut'));
   else if(e.state==='done') c.append(el('h2','Your box\u2019s software is up to date'), el('p','It is on '+e.to+' now.','mut'));
   else if(/only takes updates signed by/.test(e.why)){ c.dataset.earlyPlugin='other-key';   // BUILD 538: not a failure
@@ -12368,7 +13259,7 @@ function earlyPlugin(body){
 async function pluginUpdateCard(){
   let ps=null; try{ ps=await get('/api/plugin/state'); }catch(e){ ps=null; }
   // A newer plugin is sent as soon as the plugin answers, once per visit; the button stays if that did not work.
-  if(ps && ps.state==='behind' && !ui.pluginAuto){
+  if(ps && ps.state==='behind' && !ui.pluginAuto && !ps.ask_first){      // BUILD 612: a running firewall is asked first
     ui.pluginAuto=true; ui.pluginUpdating=true; ui.pluginAutoErr='';
     post('/api/plugin/update',{}).then(()=>{ ui.pluginUpdated=true; }).catch(e=>{ ui.pluginAutoErr=(e&&e.message)||String(e); })
       .finally(()=>{ ui.pluginUpdating=false; refresh().catch(()=>{}); });
@@ -12376,9 +13267,10 @@ async function pluginUpdateCard(){
   if(ps && (ps.state==='behind' || ps.state==='old' || ui.pluginUpdated || ui.pluginUpdating)){
     const uc=el('div',undefined,'card'); uc.append(el('h2','Plugin update'));
     if(ui.pluginUpdating) uc.append(el('p','Updating the plugin. It restarts itself and comes back in a few seconds.','mut'));
-    else if(ui.pluginUpdated && ps.state==='current') uc.append(el('p','Updated. The plugin is now '+(ps.theirs||ps.mine)+'.','mut'));
+    else if(ui.pluginUpdated && ps.state==='current'){ uc.dataset.updated='1'; uc.append(el('p','Updated. The plugin is now '+(ps.theirs||ps.mine)+'.','mut')); }
     else if(ps.state==='behind'){
       uc.append(el('p','A newer plugin is ready here ('+ps.mine+'; the firewall has '+(ps.theirs||'an older one')+'). The plugin only accepts it if it is signed by the key kept on this device.','mut'));
+      if(ps.ask_first) uc.append(el('p','This firewall is already running, so it waits for you: the plugin restarts, and its screen and phone link drop for about a minute.','mut'));   // BUILD 612
       const ub=el('button','Update the plugin'); ub.onclick=()=>act(ub, async()=>{ await post('/api/plugin/update',{}); ui.pluginUpdated=true; });
       uc.append(ub);
       if(ui.pluginAutoErr) uc.append(el('p','It did not update by itself: '+ui.pluginAutoErr,'mut'));
@@ -12427,6 +13319,8 @@ function clockFill(holder, tz, zone){
   const same = !!zone && tz.zone===zone;
   if(same || tz.ours){                      // handled: its control leaves the screen (only the way back stays, while it is Pazuzu's)
     holder.append(el('p', 'The firewall is on '+tz.zone+(same?', the same as this device.':'.'),'mut'));
+    const cc=holder.closest('[data-clock]');   // BUILD 607: set, so one line
+    if(cc && cc.tagName!=='DETAILS') settle(cc,'Time zone: '+tz.zone,'clock');
   } else {
     holder.append(el('p', lead+'Its time zone is '+tz.zone+(tz.saved?'':' (the setting it came with)')+'. '+(zone ? (tz.zones.indexOf(zone)>=0 ? 'This device is on '+zone+'.' : 'This device says '+zone+', which the firewall does not list: pick the nearest one.') : 'Pick yours.'),'mut'));
     const sel=el('select'); sel.dataset.clockZone='1'; sel.setAttribute('aria-label','Time zone');
@@ -12462,6 +13356,9 @@ function hardwareFill(holder, h){
   const fine=h.rows.filter(r=>r.level==='ok');
   if(fine.length){ const f=el('details'); f.append(el('summary','Details: what was read, and what Zenarmor says about it')); fine.forEach(r=>f.append(line(r))); holder.append(f); }
   holder.append(el('p','Zenarmor checks the hardware again when you set it up, and it has the last word.','mut'));
+  // BUILD 607 (the maintainer: "zen stays expandable unless it cant be installed"): nothing that stops it, so one line
+  const hc=holder.closest('[data-hardware]');
+  if(hc && hc.tagName!=='DETAILS' && !h.rows.some(r=>r.level!=='ok' && r.level!=='note')) settle(hc,'Zenarmor: '+h.headline.replace(/\.\s*$/,''),'hardware');
 }
 // Update the firewall from here, with its own updater. A restart is its own button, pressed on purpose.
 // An update waiting stops the wizard: the firewall refuses to install plugins until it is current, and almost every step
@@ -12599,14 +13496,20 @@ async function pluginStep(body, st, job){
   if(!np && !bs.connected && bs.command){ try{ bs.ssh=await get('/api/ssh/state'); }catch(e){} }
   if(!np) body.append(pluginCard(bs, 'Put Pazuzu on this firewall'));
   if(hanbi && !ui.phone && !np){ const bt=el('div',undefined,'card'); bt.append(el('h2','Setup channel: Bluetooth'),
-    el('p','On a Hanbi the plugin is already aboard, and a phone pairs to the box over certified Bluetooth to set it up — the plugin and the Bluetooth pairing are the one setup channel. (This device reaches the box over the network; the Bluetooth path is for a phone.)','mut')); body.append(bt); }
+    el('p','On a Hanbi the plugin is already aboard, and a phone pairs to the box over certified Bluetooth to set it up — the plugin and the Bluetooth pairing are the one setup channel. (This device reaches the box over the network; the Bluetooth path is for a phone.)','mut')); body.append(settle(bt,'Setup channel: Bluetooth, for a phone','bt')); }
   { const sc=staleInstall(job); if(sc) body.append(sc); }
   let seen=false;
   // BUILD 512 (the maintainer, dev, 12 Nov 2026: "didnt see version page?"): the version is read from the firewall itself, so it
   // is shown with or without the plugin. Before, going on without the plugin meant never seeing it.
   if(bs.connected || !ui.phone){
     // The plugin keeps itself current: when this app carries a newer one, offer it here, before anything depends on it.
-    if(bs.connected){ const uc=await pluginUpdateCard(); if(uc) body.append(uc); }
+    if(bs.connected){ const uc=await pluginUpdateCard(); if(uc) body.append(uc);
+      // BUILD 607: on and current: one line (an update still going, or one waiting, keeps its card open)
+      const pcard=body.querySelector('[data-way]');
+      const updated=!!(uc && uc.dataset.updated);
+      if(pcard && pcard.tagName!=='DETAILS' && (!uc || updated)){
+        settle(pcard, (hanbi ? 'Hanbi\u2019s software is aboard' : 'Pazuzu is on this firewall')+(bs.version ? ': version '+bs.version : '')+(updated ? ', updated just now' : ''), 'plugin');
+        if(updated) uc.remove(); } }
     let f=null; try{ f=await get('/api/firmware'); }catch(e){ f=null; }
     seen=!!(f && f.version);
     ui.fwWaiting = !!(f && f.state==='update' && !f.needs_reboot);      // BUILD 514: the firewall installs no plugin of its own while an update waits
@@ -12629,7 +13532,8 @@ async function pluginStep(body, st, job){
     // BUILD 449: the words say "press Check again" when the outside port has no cable, so there is a button for it
     // (the lab box, 2 Nov 2026: the cable went in and there was nothing to press).
     else if(f && f.offline){ const again=el('button','Check again','quiet'); again.dataset.fwAgain='1'; again.onclick=()=>act(again, async()=>{ ui.fwAuto=false; }); vc.append(again); }
-    body.append(vc);
+    // BUILD 607: up to date, and it has just looked: one line. No cable, an update waiting or not read stays open.
+    body.append((f && f.state==='current' && !f.offline && seen) ? settle(vc,'Firewall version '+f.version+', up to date','version') : vc);
     if(bs.connected && !ui.phone) body.append(clockCard());           // BUILD 480: the phone sets it from its own zone, below
     else if(np && !ui.phone) body.append(clockCard());      // BUILD 517 (the maintainer: "didn't notice time zone"): no plugin to set it, so the by-hand way
     if(bs.connected && !ui.phone) body.append(hardwareCard());
@@ -12718,7 +13622,7 @@ async function wayStep(body, st, lstep){
   body.append(head(lstep||3,'A safe way back in','If the cable ever fails, a Wi-Fi way in to the firewall\u2019s page keeps you from being locked out.'+(lstep?'':' First the Pazuzu plugin goes on the firewall, then the Wi-Fi.'), !!lstep));
   let bs={state:'none',connected:false}, ws={state:'none',done:false};
   try{ bs=await get('/api/box/state'); ws=await get('/api/wifi/state'); }catch(e){ fail(e); }
-  { const hanbi=(bs&&bs.platform==='hanbi')||ui.platform==='hanbi';
+  if(!(bs.connected && ws.no_card_plugged)){ const hanbi=(bs&&bs.platform==='hanbi')||ui.platform==='hanbi';   // BUILD 612: no card, no talk of a Wi-Fi channel
     const sc=el('div',undefined,'card'); sc.append(el('h2', hanbi?'A way back in':'Setup channel: Wi-Fi'));
     sc.append(el('p', hanbi
       ? 'Your phone paired over Bluetooth back at the plugin step. This Wi-Fi back door is a separate way in if a cable ever fails.'
@@ -12729,6 +13633,17 @@ async function wayStep(body, st, lstep){
   if(!(lstep && bs.connected)){ body.append(pluginCard(bs, '1. Put Pazuzu on this firewall')); }
   if(bs.connected && !lstep){ const uc=await pluginUpdateCard(); if(uc) body.append(uc); }
   { const hr=writeResult(st,['write-hotspot']); if(hr) body.append(hr); }
+  if(bs.connected && ws.no_card_plugged){
+    // BUILD 612 (a running firewall, 16 Dec 2026: "no wifi no offer - important for wizard users"): no Wi-Fi card plugged in, so
+    // neither the back door nor the phone backup can be made. One line, and the way on.
+    const nc=el('div',undefined,'card'); nc.dataset.way='1'; nc.dataset.noCard='1';
+    nc.append(el('p','No Wi-Fi card is plugged in, so there is no Wi-Fi back door or phone backup here. The cable and your access card are the way in. Plug a card in and this step offers them.','mut'));
+    const again=el('button','Check again','quiet'); again.onclick=()=>refresh().catch(fail); nc.append(again);
+    body.append(nc);
+    const on=el('button','Continue'); on.onclick=()=>mark('wayback','skip');
+    body.append(bar('', on));
+    return;
+  }
   const wc=el('div',undefined,'card'); wc.dataset.way='1'; wc.append(el('h2', lstep ? 'The Wi-Fi back door' : '2. The Wi-Fi back door'));   // the watcher below looks for this
   if(ws.done){
     wc.append(el('p','Set up. The network is hidden and reaches only the firewall\u2019s page.','mut'));
@@ -12904,34 +13819,41 @@ function installerForm(c, why, after){
 // Zenarmor's own setup is five screens on the firewall. This says what each one asks and what to pick, taken from Zenarmor's
 // and OPNsense's documentation. Zenarmor does its own hardware check on screen 2 and has the last word.
 function zenarmorWalk(hw){
+  // BUILD 606 (the maintainer, 15 Dec 2026, the prototype: "directions need more thought", "no mention of the database choice",
+  // "can the continue take you back"): Zenarmor's five screens as they are today (Welcome, Subscription, Database
+  // Settings, Interface Settings, Finish), one short step each, the pick said outright, and this page notices when
+  // Zenarmor is running so nobody has to come back and say so.
   const c=el('div',undefined,'card'); c.dataset.zenWalk='1';
-  c.append(el('h2','Setting up Zenarmor: what to pick on each screen'),
-    el('p','Zenarmor does not run until you finish its own setup on the firewall. It has five screens. This is what each one asks. The words in quotes are the buttons and options as Zenarmor shows them.','mut'));
-  // The setup page itself, right under the heading: it opens in a new tab so these notes stay here beside it.
+  c.append(el('h2','Set up Zenarmor: five screens'),
+    el('p','Zenarmor runs once its own setup on the firewall is done. Open it (a new tab), follow these five steps, and this page notices when it is running.','mut'));
   const top=el('div',undefined,'btnrow'); const open=fwLink('Open Zenarmor setup','/ui/zenarmor/app/wizard'); open.dataset.zenOpen='1'; top.append(open); c.append(top);
-  const ol=el('ol');
-  const item=(title, what, ...notes)=>{ const li=el('li'); li.append(el('strong',title+'. '), document.createTextNode(nopk(what))); notes.forEach(n=>li.append(means(n))); ol.append(li); };
-  const pick = hw && hw.can && hw.database==='elasticsearch'
-    ? 'This firewall has the memory and processor Zenarmor names for the fuller one, so “Local ElasticSearch DB” is a good pick. “SQLite Database” is fine if you would rather keep it light.'
-    : hw && hw.can && hw.database==='sqlite'
-      ? 'This firewall is on the small side for the fuller one, so “SQLite Database” is the pick.'
-      : '“SQLite Database” is the light pick. “Local ElasticSearch DB” wants about 8 GB of memory.';
-  item('Before you open it','On the firewall, open Interfaces, Settings. Hardware CRC, Hardware TSO and Hardware LRO should be ticked (here, ticked means switched off), and VLAN Hardware Filtering should be on Disable. A new firewall already has them this way, so most people change nothing. If you do change one, it takes effect after a restart.',
-    'Zenarmor reads the traffic straight off the network card. The card’s own shortcuts (doing checksums and joining packets itself) get in the way of that, so Zenarmor needs them off.');
-  item('Screen 1, Welcome','Tick the box for the terms of service and privacy policy, then press “I Agree”.',
-    'These are Zenarmor’s own terms, between you and Zenarmor.');
-  item('Screen 2, Hardware check and reporting database','Zenarmor checks this machine and says compatible, low-end or incompatible. It does not go on if it is incompatible. Then pick where it keeps its reports. '+pick+' You cannot change this after you finish. If you pick a local one, press “Install Database”, wait for it to finish, then press “Next”.',
-    'Reports are the lists and charts of which apps and sites your devices use. “Local ElasticSearch DB” keeps them on this firewall with richer search and charts; it wants more memory and is not offered to low-end machines. “SQLite Database” is the light one, also on this firewall, for up to about 100 devices. “Remote ElasticSearch DB” keeps them on another server you run, which most homes do not have.');
-  item('Screen 3, Deployment mode and ports','Keep the mode Zenarmor picked (“Routed mode”) and leave CPU pinning alone. Move the port your own devices plug into (your Trusted Network port, the physical port and not a VLAN on it) over to the protected side, and leave the internet side alone. Then open “Set Security Zone” and tag the protected port “lan”. Press “Next”.',
-    'Routed mode puts Zenarmor on the firewall itself, so it can block as well as report. The other modes are for special set-ups. CPU pinning gives Zenarmor’s packet work a processor core of its own so it runs smoother.',
-    'Zenarmor’s own advice is to protect the inside (LAN) side. The tag tells it which side is yours. A wrong tag, such as the internet port tagged “lan”, makes outside addresses look like your own devices in its reports.');
-  item('Screen 4, Subscription','Pick one: the free edition (“Get Me the Free Edition”; an email is optional), the 15-day free trial of the Business subscription (it asks for an email and no card), or “I already have my subscription key”. Press “Next”.',
-    'The free edition is free for good. The trial gives you the Business edition for 15 days. A key is for people who already bought a subscription.');
-  item('Screen 5, Finish','Press “Complete”.',
-    'Zenarmor saves these choices and starts. Then come back here and press the button below.');
+  const ol=el('ol'); ol.className='zen-steps';
+  const step=(screen, what, more)=>{ const li=el('li'); li.append(el('strong',screen), el('div',nopk(what))); if(more) li.append(more); ol.append(li); };
+  const why=(...lines)=>{ const d=el('details'); d.append(el('summary','Why')); lines.forEach(t=>d.append(el('p',t,'mut'))); return d; };
+  const big=hw && hw.can && hw.database==='elasticsearch';
+  step('1 · Welcome','Tick the box, then \u201cI Agree\u201d.', why('These are Zenarmor\u2019s own terms, between you and Zenarmor.'));
+  step('2 · Subscription','Press \u201cGet Me the Free Edition\u201d. The email is optional.',
+    why('The free edition is free for good. The 15-day Business trial and \u201cI already have my subscription key\u201d are the other two choices, if you want them.'));
+  step('3 · Database Settings','Pick \u201cUse a local SQLite Database\u201d. Wait for \u201cInstalled\u201d, then \u201cNext\u201d.',
+    why('This is where Zenarmor keeps its reports (which apps and sites your devices use). SQLite is light and suits a home of up to about 100 devices. It cannot be changed after you finish.',
+        big ? 'This firewall could also run the local Elasticsearch one, which wants about 8 GB of memory to itself. A home does not need it.'
+            : 'The local Elasticsearch one wants more memory than a home firewall should give it.'));
+  step('4 · Interface Settings','Leave \u201cDo not pin\u2026\u201d unticked. Under \u201cPlease choose interfaces to protect\u201d, tick only your Trusted Network port (its tag reads \u201clan\u201d). Leave the rest unticked, then \u201cNext\u201d.',
+    why('Zenarmor watches the port your own devices are on. Its other ports and VLANs are kept apart by the firewall\u2019s rules already. Leaving pinning on gives Zenarmor\u2019s packet work processor cores of its own.'));
+  step('5 · Finish','Press \u201cComplete\u201d. Its page reloads into Zenarmor\u2019s dashboard: come back to this tab.');
   c.append(ol);
-  const done=el('button','I finished Zenarmor’s setup','quiet'); done.dataset.zenDone='1'; done.onclick=()=>mark('zenarmor','done');
+  const before=el('details'); before.append(el('summary','Only if Zenarmor complains about the network card'),
+    el('p','On the firewall, Interfaces, Settings: Hardware CRC, TSO and LRO ticked (ticked means off) and VLAN Hardware Filtering on Disable. A new firewall already has them this way. A change there takes effect after a restart.','mut'));
+  c.append(before);
+  const state=el('p','Waiting for Zenarmor to start\u2026','mut'); state.dataset.zenState='1'; c.append(state);
+  const done=el('button','I finished Zenarmor\u2019s setup','quiet'); done.dataset.zenDone='1'; done.onclick=()=>mark('zenarmor','done');
   const row=el('div',undefined,'btnrow'); row.append(done); c.append(row);
+  // Look every few seconds while this card is on the page; when Zenarmor runs, the step is done by itself.
+  const look=async()=>{ if(!c.isConnected) return;
+    let r=null; try{ r=await get('/api/zenarmor/running'); }catch(e){ r=null; }
+    if(r && r.running){ state.textContent='\u2713 Zenarmor is running. You can close its tab.'; mark('zenarmor','done'); return; }
+    setTimeout(look, 8000); };
+  setTimeout(look, 8000);
   return c;
 }
 async function pluginsCard(body, st, job){
@@ -12940,7 +13862,7 @@ async function pluginsCard(body, st, job){
     installerForm(c, 'Installing a plugin needs an account that can open every page. It is for testing: your passkey approves it, the firewall closes it after a day, and you should delete it on the firewall’s Users page when you are done. Its key stays on this device.');
     body.append(c); return;
   }
-  if(job && job.kind==='plugin-install' && job.state==='done'){ c.append(el('h2','Installed'), jobCard(job)); }
+  if(job && job.kind==='plugin-install' && job.state==='done'){ c.append(el('h2','Installed'), fold('what the firewall said while installing', jobCard(job))); }   // BUILD 605: "mostly noise"
   let list=null, why='';
   const busyP=busyCard('Reading the plugin list…'); c.append(busyP);
   let unread='', usb=[]; try{ const pr=await get('/api/plugins'); list=pr.plugins; unread=pr.unread||''; usb=pr.usb_ports||[]; }catch(e){ why=(e&&e.message)||'Could not read the plugin list.'; }
@@ -13448,7 +14370,11 @@ async function reportEmailCard(body, st){
   body.append(c);
 }
 // A window opened in the click itself (so the browser allows it), sent to the manager once it is running.
-function openBlank(){ let w=null; try{ w=window.open('about:blank','_blank'); if(w) w.opener=null; }catch(e){ w=null; } return w; }
+function openBlank(){ let w=null; try{ w=window.open('about:blank','_blank'); if(w) w.opener=null; }catch(e){ w=null; }
+  // BUILD 612 (a running firewall, 16 Dec 2026: "got blank for the longest time"): the new tab says what it is waiting for at once
+  if(w){ try{ w.document.title='Opening the manager'; w.document.body.style.cssText='font:16px system-ui,sans-serif;margin:48px;color:#333;background:#fff';
+    w.document.body.textContent='Opening the manager\u2026 it shows the last reading first, then reads the firewall again. This tab fills in by itself.'; }catch(e){} }
+  return w; }
 async function openManagerNow(w){
   const r=await post('/api/manager/start',{}); ui.managerUrl=r.url;
   if(w){ try{ w.location.href=r.url; return r; }catch(e){} }
@@ -13489,10 +14415,10 @@ async function apOnboard(body, st){
   card.append(el('p','Pazuzu folds an OpenWrt access point into your networks: it creates your zone Wi-Fi on it — each SSID on its own scrambled VLAN — flags a weak password or IPv6 left on, and keeps it reachable for admin on its own network. Your devices then move over to the new networks. First this app has to be able to reach it.','mut'));
   { const ol=el('ol');
     [['Wired to your LAN','Plug it into a LAN port (where this device already is); it answers at its own address — scan below, or type that address.'],
-     ['On a port you set up here','Set the access point to get its address automatically (DHCP), give a port a zone below and press Set these up, then plug it in; it takes a 10.x address and shows up in the scan.'],
+     ['On a port you set up here','Set the access point to get its address automatically (DHCP), give a port a zone below and press Add these, then plug it in; it takes a 10.x address and shows up in the scan.'],
      ['Over its own Wi-Fi','Join the access point’s own Wi-Fi from this device, then type its address below (often 192.168.1.1); this device reaches it over that Wi-Fi.'],
     ].forEach(([t,w])=>{ const li=el('li'); li.append(el('strong',t+': '), document.createTextNode(nopk(w))); ol.append(li); });
-    card.append(fold('three ways to reach the access point to set it up', ol)); }
+    if(!ui.apRead) card.append(fold('three ways to reach the access point to set it up', ol)); }
   // BUILD 556 (the maintainer, 17 Nov 2026: "agreed"): a cabled access point is found first; joining its own Wi-Fi with a spare radio
   // is the other way, under a fold. An access point's usual starting state is a cabled one.
   const wf=el('div'); let signBox=null, jnBox=null;
@@ -13525,7 +14451,7 @@ async function apOnboard(body, st){
       const jgo=el('button',ui.apSsidOther?'Join this network':'Join “'+ui.apJoinSsid+'”'); jgo.dataset.apJoin='1';   // BUILD 512: the one thing to press here, so not a quiet button
       jgo.onclick=()=>act(jgo, async()=>{ const ss=(ui.apJoinSsid||'').trim(); if(!ss) throw new Error('Type the access point’s Wi-Fi name first.');
         await post('/api/ap/join',{ssid:ss, passphrase:ui.apJoinPw||''}); ui.apJoined=true;
-        try{ const pass=ui.apPw||''; ui.apRead=await post('/api/ap/read',{ip:(ui.apManIp||'192.168.1.1').trim(), password:pass}); ui.apPwSent=pass; }
+        try{ const pass=ui.apPw||''; ui.apJustRead=true; ui.apRead=await post('/api/ap/read',{ip:(ui.apManIp||'192.168.1.1').trim(), password:pass}); ui.apPwSent=pass; }
         catch(e){ ui.apRead=null; } });
       jn.append(bar('Uses the Wi-Fi password typed above. Once joined, Pazuzu reads the access point and offers it for the zones below.', jgo));
     }
@@ -13533,11 +14459,21 @@ async function apOnboard(body, st){
       jn.append(el('p','Joined. Read it now — on its own Wi-Fi its address is usually 192.168.1.1:','mut'));
       const rip=el('input'); rip.type='text'; rip.autocomplete='off'; rip.value=ui.apManIp||'192.168.1.1'; rip.oninput=()=>{ ui.apManIp=rip.value; };
       const rgo=el('button','Read it','quiet'); rgo.dataset.apJoinRead='1';
-      rgo.onclick=()=>act(rgo, async()=>{ const pass=ui.apPw||''; ui.apRead=await post('/api/ap/read',{ip:(ui.apManIp||'192.168.1.1').trim(), password:pass}); ui.apPwSent=pass; });
+      rgo.onclick=()=>act(rgo, async()=>{ const pass=ui.apPw||''; ui.apJustRead=true; ui.apRead=await post('/api/ap/read',{ip:(ui.apManIp||'192.168.1.1').trim(), password:pass}); ui.apPwSent=pass; });
       jn.append(rip, bar('', rgo));
     }
     jnBox=jn; }
-  { // The main way: find it on a port the firewall knows, or type a fixed address.
+  if(ui.apRead){
+    // BUILD 609 (the maintainer, the prototype, 16 Dec 2026: "hit read it and nothing happened", "the read it buttons stay and cause
+    // confusion"): once read, the finding part is one line with one quiet way to read another; what was read follows
+    // straight under it, in this card.
+    const rd=el('div',undefined,'opt'); rd.dataset.apReadDone='1'; const rm=el('div',undefined,'grow');
+    rm.append(el('div','\u2713 Read: '+(ui.apRead.model||'OpenWrt access point')+' \u00b7 '+ui.apRead.ip,'vt'));
+    const other=el('button','Read another','quiet'); other.dataset.apReadAnother='1';
+    other.onclick=()=>{ ui.apRead=null; ui.apScan=null; refresh().catch(fail); };
+    rd.append(rm, other); card.append(rd);
+  }
+  else { // The main way: find it on a port the firewall knows, or type a fixed address.
     const other=el('div');
     const find=el('button','Find it'); find.dataset.apFind='1';   // BUILD 556: the main button of this card
     find.onclick=()=>act(find, async()=>{ ui.apFound=await post('/api/ap/find',{}); ui.apRead=null; });
@@ -13555,7 +14491,7 @@ async function apOnboard(body, st){
         const row=el('div',undefined,'opt'); const m=el('div',undefined,'grow');
         m.append(el('div',(a.name||a.vendor||'OpenWrt access point')+' · '+a.ip,'vt'), el('div',a.no_password?'No password set on it yet.':'Uses the admin password from the sign-in above.','mut'));
         const pick=el('button','Read it','quiet');
-        pick.onclick=()=>act(pick, async()=>{ const pass=a.no_password?'':(ui.apPw||''); ui.apRead=await post('/api/ap/read',{ip:a.ip, password:pass}); ui.apPwSent=pass; });
+        pick.onclick=()=>act(pick, async()=>{ const pass=a.no_password?'':(ui.apPw||''); ui.apJustRead=true; ui.apRead=await post('/api/ap/read',{ip:a.ip, password:pass}); ui.apPwSent=pass; });
         row.append(m, pick); other.append(row);
       });
     }
@@ -13564,7 +14500,7 @@ async function apOnboard(body, st){
     const mip=el('input'); mip.type='text'; mip.autocomplete='off'; mip.placeholder='Its address, e.g. 192.168.1.50'; mip.value=ui.apManIp||''; mip.oninput=()=>{ ui.apManIp=mip.value; };
     mm.append(mip);
     const mgo=el('button','Read it','quiet'); mgo.dataset.apManRead='1';
-    mgo.onclick=()=>act(mgo, async()=>{ const pass=ui.apPw||''; ui.apRead=await post('/api/ap/read',{ip:(ui.apManIp||'').trim(), password:pass}); ui.apPwSent=pass; });
+    mgo.onclick=()=>act(mgo, async()=>{ const pass=ui.apPw||''; ui.apJustRead=true; ui.apRead=await post('/api/ap/read',{ip:(ui.apManIp||'').trim(), password:pass}); ui.apPwSent=pass; });
     man.append(mm, mgo); other.append(man);
     other.dataset.apWired='1';
     card.append(el('h3','Find it on your network'), other, signBox);
@@ -13572,15 +14508,15 @@ async function apOnboard(body, st){
   body.append(card);
   const r=ui.apRead;
   if(!r) return;
-  const box=el('div',undefined,'card');
-  box.append(el('h2','What Pazuzu read'), el('p',(r.model||'Access point')+(r.release?' · '+r.release:'')+' · '+r.ip,'mut'));
+  const box=el('div'); box.dataset.apReadBox='1';
+  box.append(el('h3','What Pazuzu read'), el('p',(r.model||'Access point')+(r.release?' · '+r.release:'')+' · '+r.ip,'mut'));
   if(r.https_only) box.append(el('p','Its own page is https only, so Pazuzu talks to it that way. Its certificate is one it made itself.','mut'));   // BUILD 556
   (r.notes||[]).forEach(t=>box.append(el('p',t,'mut')));
   // BUILD 555: a check that failed had a tick beside it ("✓ No root password: anyone on the network can change this access point")
-  if((r.checks||[]).length){ const ul=el('ul'); (r.checks||[]).forEach(c=>ul.append(el('li',((c.level==='stop'||c.ok===false)?'✗ ':c.level==='warn'?'⚠ ':'✓ ')+(c.text||'')))); const sc=el('div',undefined,'scroll'); sc.append(ul); box.append(el('h2','Security check'), sc); }
+  if((r.checks||[]).length){ const ul=el('ul'); (r.checks||[]).forEach(c=>ul.append(el('li',((c.level==='stop'||c.ok===false)?'✗ ':c.level==='warn'?'⚠ ':'✓ ')+(c.text||'')))); const sc=el('div',undefined,'scroll'); sc.append(ul); box.append(el('h3','Security check'), sc); }
   { // Guide to strong passwords: name the weak ones from the check, and hand over a strong one to use.
     const weak=(r.checks||[]).some(c=>c.level!=='ok' && /password|key|wpa|psk|admin|root|open/i.test(c.text||''));
-    box.append(el('h2','Make its passwords strong'));
+    box.append(el('h3','Make its passwords strong'));
     box.append(el('p',(r.no_password?'It has no admin password — set a strong one on the access point. ':'')+(weak?'The check above flags a weak or open Wi-Fi/admin password. ':'')+'Use a strong one for both its admin login and every Wi-Fi network. A fresh suggestion to copy:','mut'));
     const gen=()=>{ const a='abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789', b=new Uint32Array(20); crypto.getRandomValues(b); let o=''; b.forEach((x,i)=>{ o+=a[x%a.length]; if(i===5||i===11||i===17) o+='-'; }); return o; };
     if(!ui.apStrongPw) ui.apStrongPw=gen();
@@ -13593,11 +14529,12 @@ async function apOnboard(body, st){
     const rel=el('button','Hand the radio back (undo the Wi-Fi link)','quiet'); rel.dataset.apRelease='1';
     rel.onclick=()=>act(rel, async()=>{ await post('/api/write/undo',{}); ui.apRead=null; ui.apScan=null; });
     box.append(el('p','When the access point is on your VLANs, hand the spare radio back to its other roles:','mut'), bar('', rel)); }
-  { box.append(el('h2','When you set it up'));
+  { box.append(el('h3','When you set it up'));
     const f6=el('label'); f6.style.display='block'; f6.style.margin='4px 0 2px'; const cb6=el('input'); cb6.type='checkbox'; cb6.checked=ui.apIpv6Off!==false; cb6.onchange=()=>{ ui.apIpv6Off=cb6.checked; }; f6.append(cb6, document.createTextNode(' Switch IPv6 off on it (part of the baseline)')); box.append(f6);
     const fd=el('label'); fd.style.display='block'; fd.style.margin='2px 0 6px'; const cbd=el('input'); cbd.type='checkbox'; cbd.checked=ui.apDhcpOff!==false; cbd.onchange=()=>{ ui.apDhcpOff=cbd.checked; }; fd.append(cbd, document.createTextNode(' Stop it handing out addresses — the firewall does, on the VLAN')); box.append(fd); }
-  box.append(el('p','Now, in “Zones with no port” below, pick “Its Wi-Fi on the access point” for each zone it should broadcast (Smart devices, Guests). Set these up creates those networks on it, each on the zone’s scrambled VLAN — then move your devices over to them. Its own existing Wi-Fi is left alone, it stays reachable on its own network for admin, and management is never put on it.','mut'));
-  body.append(box);
+  box.append(el('p','Next, under Zones with no port, its Wi-Fi zones are already set to live on it. Add these makes them.','mut'));
+  card.append(box);
+  if(ui.apJustRead){ ui.apJustRead=false; setTimeout(()=>{ try{ card.scrollIntoView({block:'start', behavior:'smooth'}); }catch(e){} },0); }
 }
 
 async function zonesStep(body, st, job){
@@ -13615,7 +14552,7 @@ async function zonesStep(body, st, job){
     return;
   }
   body.append(backLink('zones'));
-  body.append(head(2,'Which port is which?','Optional — assign ports to zones if you want, or skip and set zones up any time in the manager. Nothing is changed on the firewall until you press Save and continue or Set these up.'));
+  body.append(head(2,'Which port is which?','Optional — assign ports to zones if you want, or skip and set zones up any time in the manager. Nothing is changed on the firewall until you press Save and continue or Add these.'));
   let data; try{ data=await get('/api/interfaces'); }catch(e){ fail(e); return; }
   body.append(means('a zone is the job a port does, and the job decides what its devices may reach. The Trusted Network is your own devices. Management is the only side that can open the firewall’s settings. Smart devices and Guests get the internet and nothing else, and are kept away from your own devices. Public servers are kept away from your private networks. Quarantine is cut off completely. A zone you leave off simply has no port.'));
   const card=el('div',undefined,'card'); const tbl=el('table'); const hr=el('tr');
@@ -13653,7 +14590,7 @@ async function zonesStep(body, st, job){
     small.append(c); };
   card.querySelectorAll('select').forEach(sel=>sel.addEventListener('change',()=>setTimeout(tooSmall,0)));
   tooSmall();
-  await apOnboard(body, st);   // the access point and its sign-in come first: read it here, then it shows in the set-up list below and Set these up folds it in one pass
+  await apOnboard(body, st);   // the access point and its sign-in come first: read it here, then it shows in the set-up list below and Add these folds it in one pass
   // Zones with no port: a spare port first (Management gets the first one), else a VLAN of its own. Pazuzu puts it on
   // the firewall with a random private network, hands out addresses there with Kea, and saves the zone to it.
   if(st.passkeys>0||st.light){
@@ -13661,10 +14598,11 @@ async function zonesStep(body, st, job){
     const sug=data.suggest||{}; const WIFI_NAME={iot:'IoT',guest:'Guests',kids:'KidsNet'};
     const vc=el('div',undefined,'card'); vc.dataset.vlans='1';
     vc.append(el('h2','Zones with no port: set them up for you'));
-    vc.append(el('p','Pazuzu suggests a home for each zone from this box’s own ports and Wi-Fi cards; change any of them before you press Set these up. A spare port or a Wi-Fi network of its own needs nothing else. A VLAN needs your switch or access point to carry the same number — on an OpenWrt access point, the manager’s Wi-Fi section tags it for you after setup. Each gets a random private network, the firewall’s address on it and addresses handed out by Kea. If a step is refused, everything is taken back.','mut'));
+    // BUILD 609 (the maintainer, 16 Dec 2026: "tighten"): what to do, in two lines; the why of each pick is on its row
+    vc.append(el('p','Each zone has a suggested home below. Change any of them, then press Add these. A VLAN needs your switch or access point to carry it.','mut'));
     { const sl=el('label'); sl.style.display='block'; sl.style.margin='4px 0 4px'; const scb=el('input'); scb.type='checkbox'; scb.checked=ui.scramble!==false; scb.onchange=()=>{ ui.scramble=scb.checked; };
-      sl.append(scb, document.createTextNode(' Scramble the network — random subnets and VLAN numbers (recommended; part of the baseline)')); vc.append(sl);
-      const sn=el('div','Uncheck only for testing: you get fixed, repeatable addresses, and the manager flags the network as not-done until you scramble.','mut'); sn.style.fontSize='13px'; sn.style.margin='0 0 12px'; vc.append(sn); }
+      sl.append(scb, document.createTextNode(' Scramble: random subnets and VLAN numbers (recommended)')); vc.append(sl);
+      const sn=el('div','Off only for testing: fixed, repeatable addresses, flagged until scrambled.','mut'); sn.style.fontSize='13px'; sn.style.margin='0 0 12px'; vc.append(sn); }
     const rnd=()=>{ const a='abcdefghjkmnpqrstuvwxyz23456789', b=new Uint32Array(15); crypto.getRandomValues(b); let o=''; b.forEach((x,i)=>{ o+=a[x%a.length]; if(i===4||i===9) o+='-'; }); return o; };
     const chooser={}, extra={}, why={}; const tbl2=el('table');
     PZ.forEach(z=>{ const tr=el('tr'); const name=el('td'); name.append(el('div',ZONE_NAMES[z]||z)); why[z]=el('div','','mut'); why[z].style.fontSize='13px'; name.append(why[z]); tr.append(name);
@@ -13692,8 +14630,12 @@ async function zonesStep(body, st, job){
         if(has && ui.apRead && /^vlan/.test(aD) && (z==='iot'||z==='guest'||z==='kids'||z==='dmz') && [...sel.options].some(o=>o.value.startsWith('ap:'))){
           sel.disabled=false; sel.dataset.onAp='1'; sel.title='';
           [...sel.options].forEach(o=>{ const ok=o.value===''||o.value.startsWith('ap:'); o.hidden=!ok; o.disabled=!ok; if(o.value==='') o.textContent='Leave as it is'; });
-          if(!sel.dataset.touched || !(sel.value===''||sel.value.startsWith('ap:'))) sel.value='';
-          why[z].textContent='Already has its network. Its Wi-Fi can go on the access point.'; return; }
+          // BUILD 610 (the prototype, 16 Dec 2026: "Wi-Fi zones are set to live on the access point" over two rows left
+          // as they were, and Add these greyed out): Smart devices and Guests go on the access point by default, as a zone
+          // without a network does; the 2.4 GHz radio first.
+          const rs=(ui.apRead.radios)||[]; const r24=rs.find(x=>/2\.?4/.test(x.band||''))||rs[0];
+          if(!sel.dataset.touched || !(sel.value===''||sel.value.startsWith('ap:'))) sel.value=((z==='iot'||z==='guest') && r24) ? 'ap:'+r24.name : '';
+          why[z].textContent=sel.value ? 'Already has its network. Its Wi-Fi goes on your access point ('+(r24&&r24.band||'Wi-Fi')+').' : 'Already has its network. Its Wi-Fi can go on the access point.'; return; }
          if(has){ sel.value=''; sel.title='This zone already has a port.'; why[z].textContent='Already has a port.'; return; } sel.title='';
         const s0=sug[z]||{}; why[z].textContent=s0.why||'';
         if(!sel.dataset.touched){ let want=s0.pick||'';
@@ -13705,25 +14647,23 @@ async function zonesStep(body, st, job){
     vc.append(tbl2);
     if(ui.apRead){
       const hint=el('div',undefined,'mut'); hint.style.margin='8px 0'; hint.style.fontSize='13px';
-      hint.textContent='OpenWrt access point read ('+((ui.apRead.model)||'access point')+'). Its Wi-Fi zones below are set to live on it (switch any to a firewall radio if you’d rather). Set these up creates each on the access point, on its zone’s scrambled VLAN; it stays reachable on its own network for admin, and management is never put on it.';
+      hint.textContent='Wi-Fi zones are set to live on the access point you read ('+((ui.apRead.model)||'access point')+'). Pick a firewall radio instead if you\u2019d rather.';
       vc.append(hint);
     } else if(ui.apJoinSsid){
       const warn=el('div',undefined,'mut'); warn.style.margin='8px 0'; warn.style.fontSize='13px';
       warn.textContent='You picked an access point (“'+ui.apJoinSsid+'”) but haven’t read it yet. Join and Read it in the access-point card above, then its radios appear here and these Wi-Fi zones move onto it. Until then they are set up on this firewall’s own radios.';
       vc.append(warn);
     }
-    if(data.dhcp_server==='dnsmasq'){   // BUILD 499: asked each time, Kea recommended
-      if(ui.dhcpPick!=='kea' && ui.dhcpPick!=='dnsmasq') ui.dhcpPick='kea';
-      const dc=el('div'); dc.dataset.dhcpPick='1'; dc.append(el('h3','Who hands out addresses'),
-        el('p','This firewall hands out addresses with dnsmasq, the one OPNsense starts with. Pazuzu works best with Kea, OPNsense\u2019s newer DHCP server: its checks and fixed addresses are built around it. Moving keeps every device\u2019s address, and Undo puts dnsmasq back.','mut'));
-      const opt=(val, title, txt)=>{ const l=el('label',undefined,'opt '+(ui.dhcpPick===val?'sel':'')); const r=el('input'); r.type='radio'; r.name='dhcpPick'; r.checked=ui.dhcpPick===val;
-        const t=el('div'); t.append(el('div',title), el('div',txt,'mut')); l.append(r,t);
-        r.onchange=()=>{ ui.dhcpPick=val; saveUi(); dc.querySelectorAll('label.opt').forEach(x=>x.className='opt'); l.className='opt sel'; }; return l; };
-      dc.append(opt('kea','Move to Kea (recommended)','Your current ranges and fixed addresses move over, then the new networks are added there.'),
-                opt('dnsmasq','Keep dnsmasq','The new networks get their ranges in dnsmasq. You can move to Kea later.'));
+    if(data.dhcp_server==='dnsmasq'){   // BUILD 605 (the maintainer, 15 Dec 2026: "should they just be on KEA?"): moved, not asked
+      ui.dhcpPick='kea';
+      const dc=el('div'); dc.dataset.dhcpPick='1';
+      dc.append(el('p','Addresses move from dnsmasq to Kea. Your ranges and fixed addresses come along, and Undo puts dnsmasq back.','mut'));
       vc.append(dc);
     }
-    const mk=el('button','Set these up'); mk.onclick=()=>act(mk, async()=>{ const ports={}, zones=[], wifi={}, apNets=[];
+    // BUILD 607 (the maintainer, the prototype, 16 Dec 2026: "add these/set these up are redundant, no?"): one button. What it will add
+    // is listed above it as the picks change (BUILD 587's plain words, kept), so the one press is the decision.
+    const mk=el('button','Add these'); mk.dataset.zonesAdd='1';
+    const gather=()=>{ const ports={}, zones=[], wifi={}, apNets=[];
       PZ.forEach(z=>{ const v=chooser[z].disabled?'':chooser[z].value;
         if(v.startsWith('port:')) ports[z]=v.slice(5);
         else if(v.startsWith('wifi:')) wifi[z]={card:v.slice(5), ssid:extra[z].ssid.value.trim(), passphrase:extra[z].pw.value};
@@ -13734,9 +14674,29 @@ async function zonesStep(body, st, job){
       for(const [z,w] of Object.entries(wifi)){ if(!w.ssid) throw new Error((ZONE_NAMES[z]||z)+': give the Wi-Fi a name.'); if(w.passphrase.length<8||w.passphrase.length>63) throw new Error((ZONE_NAMES[z]||z)+': a Wi-Fi password must be 8 to 63 characters.'); }
       for(const n of apNets){ if(!n.ssid) throw new Error((ZONE_NAMES[n.zone]||n.zone)+': give the access point Wi-Fi a name.'); if(n.passphrase.length<8||n.passphrase.length>63) throw new Error((ZONE_NAMES[n.zone]||n.zone)+': a Wi-Fi password must be 8 to 63 characters.'); }
       if(!used.length&&!zones.length&&!cards.length) throw new Error('Pick a port, a Wi-Fi card, a VLAN, or the access point for at least one zone.');
-      const ap = (ui.apRead && apNets.length) ? {ip:ui.apRead.ip, password:ui.apPwSent||'', networks:apNets, ipv6_off:ui.apIpv6Off!==false, dhcp_off:ui.apDhcpOff!==false} : null;
-      ui.sawZoneVlans=false;
-      await post('/api/zones/vlans',{zones:zones,ports:ports,wifi:wifi,scramble:ui.scramble!==false,ap:ap,trusted:picks.trusted||'',dhcp:data.dhcp_server==='dnsmasq'?(ui.dhcpPick||'kea'):null}); await refresh(); });   // BUILD 450: the Trusted port as picked above, saved or not
+      return {ports, zones, wifi, apNets}; };
+    const homeDev=picks.trusted||((st.zones&&st.zones.assignments&&st.zones.assignments.trusted)||{}).device||'your Home port';
+    const portWords=d=>{ const p=spare.find(x=>x.device===d); return p?(p.label+(p.link?' ('+p.link+')':' (no cable in it)')):d; };
+    const addsOf=({ports, zones, wifi, apNets})=>{ const adds=[];
+      Object.entries(ports).forEach(([z,d])=>adds.push((ZONE_NAMES[z]||z)+' on '+portWords(d)));
+      Object.entries(wifi).forEach(([z,w])=>adds.push((ZONE_NAMES[z]||z)+' as its own Wi-Fi \u201c'+w.ssid+'\u201d'));
+      apNets.forEach(n=>adds.push((ZONE_NAMES[n.zone]||n.zone)+' as Wi-Fi \u201c'+n.ssid+'\u201d on the access point, on a VLAN of its own'));
+      zones.filter(z=>!apNets.some(n=>n.zone===z)).forEach(z=>adds.push((ZONE_NAMES[z]||z)+' as a VLAN of its own on your Home port ('+homeDev+')'));
+      return adds; };
+    const cf=el('div',undefined,'card'); cf.dataset.zonesConfirm='1';
+    const drawPlan=()=>{ cf.replaceChildren(); let g=null; try{ g=gather(); }catch(e){ cf.append(el('p',(e&&e.message)||String(e),'mut')); mk.disabled=true; return; }
+      mk.disabled=false; const adds=addsOf(g);
+      cf.append(el('h3','Pazuzu will add '+adds.length+(adds.length===1?' network':' networks')+' to this firewall'));
+      const ul=el('ul'); adds.forEach(a=>ul.append(el('li',a))); cf.append(ul);
+      cf.append(el('p','Nothing is added until you press Add these.','mut')); };
+    vc.addEventListener('change',drawPlan); vc.addEventListener('input',drawPlan);
+    mk.onclick=()=>{ $('err').textContent=''; let g; try{ g=gather(); }catch(e){ fail(e); return; }
+      const {ports, zones, wifi, apNets}=g;
+      act(mk, async()=>{
+        const apMac=(((ui.apFound&&ui.apFound.found)||[]).find(a=>ui.apRead&&a.ip===ui.apRead.ip)||{}).mac||'';   // BUILD 609: so the move to Kea keeps its address
+        const ap = (ui.apRead && apNets.length) ? {ip:ui.apRead.ip, mac:apMac, password:ui.apPwSent||'', networks:apNets, ipv6_off:ui.apIpv6Off!==false, dhcp_off:ui.apDhcpOff!==false} : null;
+        ui.sawZoneVlans=false;
+        await post('/api/zones/vlans',{zones:zones,ports:ports,wifi:wifi,scramble:ui.scramble!==false,ap:ap,trusted:picks.trusted||'',dhcp:data.dhcp_server==='dnsmasq'?(ui.dhcpPick||'kea'):null}); await refresh(); }); };   // BUILD 450: the Trusted port as picked above, saved or not
     // BUILD 515 (the maintainer, live disc on plain 26.7): said here, before the button, when this firewall's port form cannot do it
     // BUILD 516 (the maintainer, 12 Nov 2026: "set these up should just be update (a dead end requiring back)", "let them update"):
     // when this firewall's port form cannot do it, the button here IS the update, on a live disc too.
@@ -13748,6 +14708,7 @@ async function zonesStep(body, st, job){
       vc.append(ow);
       zoneBtn=el('button','Update it now'); zoneBtn.dataset.zonesUpdate='1';
       zoneBtn.onclick=()=>act(zoneBtn, async()=>{ delete ui.done.plugin; delete ui.skipped.plugin; ui.force=null; ui.fwAuto=false; saveUi(); await post('/api/firmware/update',{}); }); }
+    if(zoneBtn===mk){ vc.append(cf); drawPlan(); }
     vc.append(bar('',zoneBtn)); body.append(vc);
     await kidsCard(body, st);
   }
@@ -13776,7 +14737,12 @@ async function zonesStep(body, st, job){
     ui.done.zones=true; ui.force=null; saveUi();
   });
   const skipZones=el('button','Skip — set zones up later','quiet'); skipZones.onclick=()=>mark('zones','skip');   // this whole step is optional: skipping reaches the manager, where zones can be set up any time
-  body.append(bar('Assign what you want now, or skip — this step is optional and you can set zones up any time in the manager.', save, skipZones));
+  // BUILD 605 (the maintainer, 15 Dec 2026: "hit skip to get past"): once Set these up has made zones, the way on is Continue, not Skip
+  const made=z=>{ const a=st.zones&&st.zones.assignments&&st.zones.assignments[z]; return !!(a&&a.device&&(data.interfaces.find(i=>i.device===a.device)||{}).assigned); };   // made on the firewall, not just remembered for later
+  if(['management','iot','guest','kids','dmz','quarantine'].some(made)){
+    save.textContent='Continue';
+    body.append(bar('Your zones are made. Continue saves the ports above and goes on to Wi-Fi.', save));
+  } else body.append(bar('Assign what you want now, or skip — this step is optional and you can set zones up any time in the manager.', save, skipZones));
 }
 
 const SHIELDS=['Firewall-only DNS','Packet inspection (IPS)','Block lists','Ad lists'];
@@ -14072,7 +15038,9 @@ async function lightRules(body, st, job){
   const showResult = job && job.kind==='plan' && job.state==='done' && job.result && !ui.sawPlan;
   // One press runs all three parts: after a part that was kept, the next one starts by itself. A stage that stopped ends the
   // run; so does a part that made no progress (the same part would only come round again).
-  if(showResult && job.result.outcome!=='stopped' && group && ui.chain && ui.chainFrom!==group){
+  // BUILD 596 (a test box, 7 Dec 2026: "button brings me back to same page"): chain on only when the run moved to a new part.
+  // A run that left the same part to do showed the same page again, with its result never shown; now the result shows.
+  if(showResult && job.result.outcome!=='stopped' && group && ui.chain && ui.chainFrom!==group && ui.chainRan!==group){
     ui.chainFrom=group; ui.chainLines=(ui.chainLines||[]).concat(stageLines(job.result)); ui.sawPlan=true; ui.lightGo=true; return refresh();
   }
   if(!group && !showResult){ if(st.light) ui.done.rules=true; else ui.at='access'; ui.lightGo=false; ui.runAt=null; ui.chain=false; ui.chainFrom=''; ui.chainLines=[]; saveUi(); return refresh(); }   // rules finished: on to Admin (the last step before the hand-off); the careful way: on to the access card
@@ -14136,10 +15104,10 @@ async function lightRules(body, st, job){
   else { c.append(el('h2','Not ready yet'), el('p',why||'The firewall did not say what is left.','mut')); }
   body.append(p.new_rules||pv ? fold('what will be switched on', c) : c);
   if(group!=='stock'){ const ic=await internetCard(st, job); body.append(ic.dataset.problem ? ic : fold('the internet and the tests', ic)); }
-  if(!p.new_rules && pv && ui.lightGo && st.light){ ui.lightGo=false; act(null, async()=>{ await post('/api/plan/run',{digest:pv.digest, group}); }); return; }   // the careful way: each part is its own press (its own passkey)
+  if(!p.new_rules && pv && ui.lightGo && st.light){ ui.lightGo=false; ui.chainRan=group; act(null, async()=>{ await post('/api/plan/run',{digest:pv.digest, group}); }); return; }   // the careful way: each part is its own press (its own passkey)
   const go=el('button', p.new_rules ? 'Add the rules' : (pv ? run.go : 'Check again'));
   go.onclick=()=>{
-    if(p.new_rules||pv){ ui.chain=true; ui.chainFrom=''; ui.chainLines=[]; }
+    if(p.new_rules||pv){ ui.chain=true; ui.chainFrom=''; ui.chainLines=[]; ui.chainRan=p.new_rules?'':group; }
     if(p.new_rules){ ui.lightGo=true; ui.total=p.new_rules||0; act(go,()=>post('/api/rules/apply',{limit:ui.limit})); }
     else if(pv){ act(go, async()=>{ await post('/api/plan/run',{digest:pv.digest, group}); }); }
     else refresh().catch(fail);
@@ -14365,7 +15333,7 @@ def make_handler(wizard: Wizard, port_getter: Callable[[], int]):
             "/api/interfaces": lambda: wizard.interfaces(),
             "/api/plan": lambda: wizard.plan(),
             "/api/ready": lambda: wizard.ready(),           # BUILD 493: the careful path's way in, as the manager's Get ready
-            "/api/verify": lambda: wizard.run_checks(),
+            "/api/verify": lambda: wizard.verify_and_tell(),
             "/api/unguarded": lambda: wizard.unguarded(),
             "/api/firmware": lambda: wizard.firmware(),
             "/api/needs": lambda: wizard.needs(),                          # BUILD 581: the one "needs you" list
@@ -14385,6 +15353,7 @@ def make_handler(wizard: Wizard, port_getter: Callable[[], int]):
             "/api/otp-server": lambda: wizard.otp_server_state(),
             "/api/time-zone": lambda: wizard.time_zone_state(),
             "/api/hardware": lambda: wizard.hardware_state(),
+            "/api/zenarmor/running": lambda: wizard.zenarmor_running(),     # BUILD 606: the setup notices by itself
             "/api/wifi/state": lambda: wizard.wifi_state(),
             "/api/hotspot": lambda: wizard.hotspot_state(),
             "/api/after": lambda: wizard.after_state(),
@@ -14509,6 +15478,7 @@ def make_handler(wizard: Wizard, port_getter: Callable[[], int]):
             "/api/ap/vlans": lambda d: wizard.ap_vlans_start(d),
             "/api/ap/join-network": lambda d: wizard.ap_join_network(d),
             "/api/country/narrow": lambda d: wizard.country_narrow_start(),
+            "/api/geoip/set": lambda d: wizard.geoip_set_start(d),          # BUILD 603: the ranges' source, at the country card
             "/api/trial": lambda d: wizard.trial_set(d.get("on")),
             "/api/mode": lambda d: wizard.mode_set(d.get("mode")),
             "/api/control/skip": lambda d: wizard.control_skip(),
@@ -14744,6 +15714,9 @@ def main(argv: list[str] | None = None, *, looker: Callable | None = None) -> in
     parser.add_argument("--manager", action="store_true",
                         help="open the manager as before beta 1 locked it away (the maker's own switch: it still needs the "
                              "sign-in and the plugin, and the pazuzu_manager folder, which the beta build does not have)")
+    parser.add_argument("--look", action="store_true",
+                        help="testing: open the manager to look only, on a computer that is not linked to the "
+                             "firewall's plugin (implies --manager; the manager changes nothing from here)")
     parser.add_argument("--box", default="",
                         help="connect straight to an already-installed plugin, as ADDRESS#CODE "
                              "(for example http://192.168.1.1:8787#<code>). On a real Hanbi box the box's "
@@ -14810,6 +15783,9 @@ def main(argv: list[str] | None = None, *, looker: Callable | None = None) -> in
     try:
         service = ps.Service(key_dir / pk.CREDENTIALS_FILE, ps.origin_for(args.port))
         wizard = Wizard(key_dir, base, verify, service, manifest=args.manifest)
+        if args.look:
+            wizard.look = True                          # BUILD 599: look only (testing); it needs the manager's window
+            args.manager = True
         if args.manager:
             wizard.manager_override = True              # BUILD 495 (the maintainer, 10 Nov 2026: "what was the switch for opening manager for me?")
         if args.phone:

@@ -213,10 +213,12 @@ class Telemetry:
         p = self.key_dir / OUTBOX / name
         return p if p.exists() else None
 
-    def send(self, name: str, address: str | None = None, opener=None, timeout: float = 15) -> dict:
+    def send(self, name: str, address: str | None = None, opener=None, timeout: float = 15, token: str = "") -> dict:
         """POST one waiting report to the reports address, exactly as the file holds it, over HTTPS with the system's
         own certificate check (Let's Encrypt on reports.hanbi.net). A 2xx moves it to sent/; anything else leaves it
-        where it is with the reason. Through this PC's own connection, never the box, never the VPN."""
+        where it is with the reason. Through this PC's own connection, never the box, never the VPN. `token`: the beta
+        token, sent as X-Pazuzu-Beta as /api/feedback does (legal 30 Nov, item 4); the receiver refuses a report
+        without it once it has one set."""
         p = self._named(name)
         if p is None:
             return {"ok": False, "why": "That report is not waiting any more."}
@@ -230,7 +232,8 @@ class Telemetry:
             else:
                 import urllib.request
                 req = urllib.request.Request(url, data=body, method="POST",
-                                             headers={"Content-Type": "application/json", "User-Agent": "pazuzu-manager"})
+                                             headers={"Content-Type": "application/json", "User-Agent": "pazuzu-manager",
+                                                      **({"X-Pazuzu-Beta": token} if token else {})})
                 with urllib.request.urlopen(req, timeout=timeout) as r:      # verifies the certificate against the system's roots
                     code, answer = r.status, r.read()[:200].decode("utf-8", "replace")
         except Exception as exc:  # noqa: BLE001

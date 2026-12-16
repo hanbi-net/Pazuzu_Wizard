@@ -13,7 +13,9 @@ import re
 from typing import Any, Mapping, Sequence
 
 _USB = re.compile(r"^(ue|cdce|ure|axe|axge|ipheth|urndis|muge)\d+$")
-_WIFI = re.compile(r"^(wlan|iwm|iwn|iwx|iwlwifi|ath|bwfm|rtwn|urtwn|run|rsu|bwi|ral|rum|zyd|otus|mt7\d*)\d*$")
+# BUILD 601 (a beta box, 15 Dec 2026: "No USB network port or Wi-Fi card is showing" with its Wi-Fi backup set up):
+# a Wi-Fi card is used through a clone named after it (run0_wlan1, iwn0_wlan1), and that clone is the port the firewall lists.
+_WIFI = re.compile(r"^(wlan|iwm|iwn|iwx|iwlwifi|ath|bwfm|rtwn|urtwn|run|rsu|bwi|ral|rum|zyd|otus|mt7\d*)\d*(_wlan\d+)?$")
 LABELS = {"usb": "USB network port (a phone's tethering, or a USB adapter)", "wifi": "Wi-Fi card"}
 IN_USE = ("wan", "lan")                    # roles that already carry the main internet or the home network
 

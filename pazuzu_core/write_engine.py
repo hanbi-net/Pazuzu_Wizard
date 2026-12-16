@@ -138,9 +138,15 @@ CAPS: dict[str, Cap] = {c.id: c for c in (
     # "pass" is the forward's own "Firewall rule" setting (26.7): Pass admits its traffic with the translation, ahead of
     # every rule, so the baseline's internet-side deny cannot bury a forward the person already had (BUILD 430).
     Cap("dnat_rule", "Send a network's DNS (or time) to the firewall", "dnat_rules", "/api/firewall/d_nat/search_rule", "item",
-        frozenset({"disabled", "interface", "ipprotocol", "protocol", "destination.network", "destination.port",
-                   "target", "local-port", "descr", "pass"}), key="descr", apply="filter",
-        free=frozenset({"destination.network", "destination.port", "target", "local-port", "descr"})),
+        frozenset({"disabled", "interface", "ipprotocol", "protocol", "source.network", "source.not", "destination.network",
+                   "destination.port", "target", "local-port", "descr", "pass"}), key="descr", apply="filter",
+        free=frozenset({"source.network", "destination.network", "destination.port", "target", "local-port", "descr"})),
+    # BUILD 587 (2 Dec 2026: a live firewall's home DNS redirect caught a lab firewall's own resolver): the devices a redirect
+    # leaves alone because they resolve for themselves (a second firewall, a Pi-hole, a NAS with its own resolver). One
+    # host list, PZ_resolves_itself; addresses, or the names of Pazuzu's own per-device lists (PZ_dev_<mac>).
+    Cap("resolve_alias", "Devices that resolve names for themselves", "aliases", "/api/firewall/alias/search_item", "item",
+        frozenset({"enabled", "name", "type", "content", "description"}),
+        apply="/api/firewall/alias/search_item", free=frozenset({"content", "description"})),
     # KidsNet (kids_net.py, the maintainer 14 Nov 2026): its DNS redirect goes to the family DNS service the person picked, one of
     # the servers pinned there and nothing else, on its own pass; and the list of public DNS servers it may not use.
     Cap("kids_dnat", "Send KidsNet's DNS to its family filter", "dnat_rules", "/api/firewall/d_nat/search_rule", "item",
@@ -276,7 +282,7 @@ def _check_values(cap: Cap, v: dict[str, str]) -> None:
             raise WriteError("Pazuzu's rules must say they are Pazuzu's.")
         if "sequence" in v and not v["sequence"].isdigit():
             raise WriteError("A rule's order is a number.")
-        if "destination_port" in v and v["destination_port"] != "IoT_cloud_ports" and not (
+        if "destination_port" in v and v["destination_port"] not in ("IoT_cloud_ports", "Home_everyday_ports", "PZ_udp_open") and not (
                 v["destination_port"].isdigit() and 1 <= int(v["destination_port"]) <= 65535):
             raise WriteError("A port is a number from 1 to 65535.")
     elif cap.id in ("ids_general", "unbound_dnsbl"):
@@ -310,13 +316,27 @@ def _check_values(cap: Cap, v: dict[str, str]) -> None:
         if not v.get("description", "").startswith("Pazuzu"):
             raise WriteError("Pazuzu's entries must say they are Pazuzu's.")
     elif cap.id == "cloud_alias":
-        kind = {"IoT_cloud_ports": "port", "IoT_cameras": "mac"}.get(v.get("name", ""))
+        # BUILD 595: Home_everyday_ports, the home network's everyday ports (push and mail), is a port list too.
+        # BUILD 612: PZ_udp_open, every UDP port but 53 (DNS), 123 (time) and 443 (QUIC), as ranges, for Pazuzu's own UDP allows
+        kind = {"IoT_cloud_ports": "port", "IoT_cameras": "mac", "Home_everyday_ports": "port",
+                "PZ_udp_open": "port"}.get(v.get("name", ""))
         if kind is None or v.get("type", kind) != kind:
-            raise WriteError("Only IoT_cloud_ports (ports) and IoT_cameras (hardware addresses) are made here.")
+            raise WriteError("Only IoT_cloud_ports and Home_everyday_ports (ports) and IoT_cameras (hardware addresses) "
+                             "are made here.")
         for x in [y for y in v.get("content", "").split("\n") if y]:
-            ok = (x.isdigit() and 1 <= int(x) <= 65535) if kind == "port" else bool(re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", x))
+            rng = v.get("name") == "PZ_udp_open" and re.fullmatch(r"(\d{1,5}):(\d{1,5})", x)
+            ok = (bool(rng) and 1 <= int(rng.group(1)) < int(rng.group(2)) <= 65535) if rng else (
+                (x.isdigit() and 1 <= int(x) <= 65535) if kind == "port" else bool(re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", x)))
             if not ok:
                 raise WriteError("A port list holds port numbers; a camera list holds full hardware (MAC) addresses only.")
+        if "description" in v and not v["description"].startswith("Pazuzu"):
+            raise WriteError("Pazuzu's entries must say they are Pazuzu's.")
+    elif cap.id == "resolve_alias":
+        if v.get("name") != RESOLVES_ITSELF or v.get("type", "host") != "host":
+            raise WriteError("The list of devices that resolve for themselves is PZ_resolves_itself, a host list.")
+        for m in [x for x in v.get("content", "").split("\n") if x]:
+            if not (re.match(r"^PZ_dev_[0-9a-f]{12}$", m) or _is_ip(m)):
+                raise WriteError("That list holds addresses, or Pazuzu's own device lists (PZ_dev_...), nothing else.")
         if "description" in v and not v["description"].startswith("Pazuzu"):
             raise WriteError("Pazuzu's entries must say they are Pazuzu's.")
     elif cap.id == "q_alias":
@@ -350,12 +370,16 @@ def _check_values(cap: Cap, v: dict[str, str]) -> None:
         ntp = v.get("descr", "").startswith("PZ-NAT-NTP ")       # a time redirect (BUILD 424): UDP 123 only
         if not ntp and not v.get("descr", "").startswith("PZ-NAT-DNS "):
             raise WriteError("Pazuzu's redirects must say they are Pazuzu's (PZ-NAT-DNS or PZ-NAT-NTP).")
-        if ntp and (v.get("destination.port") != "123" or v.get("local-port") != "123" or v.get("protocol") != "udp"):
+        if ntp and (v.get("destination.port") != "123" or v.get("local-port") != "123"
+                    or str(v.get("protocol", "")).lower() != "udp"):        # BUILD 589: the firewall may say "UDP"
             raise WriteError("A time redirect is UDP port 123 in and port 123 on the firewall, nothing else.")
         if not ntp and (v.get("destination.port") != "53" or v.get("local-port") != "53"):
             raise WriteError("A DNS redirect is port 53 in and port 53 on the firewall, nothing else.")
         if v.get("destination.network") != "any":
             raise WriteError("A DNS redirect catches lookups to any outside server.")
+        if "source.network" in v or "source.not" in v:                 # BUILD 587: the one exception a redirect may have
+            if v.get("source.network") != RESOLVES_ITSELF or str(v.get("source.not")) != "1":
+                raise WriteError("A redirect's only exception is the list of devices that resolve for themselves.")
         try:
             target = ipaddress.ip_address(v.get("target", ""))
         except ValueError:
@@ -435,6 +459,17 @@ def _selected_keys(node: Any) -> list[str]:
 _MISSING = object()
 
 
+RESOLVES_ITSELF = "PZ_resolves_itself"
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text.strip())
+        return True
+    except ValueError:
+        return False
+
+
 def _dig(form: Any, path: str) -> Any:
     """A value inside the firewall's form by dotted path (a name with no dot is just a key)."""
     node = form
@@ -443,6 +478,18 @@ def _dig(form: Any, path: str) -> Any:
             return _MISSING
         node = node[part]
     return node
+
+
+def _flat(nested: Mapping, prefix: str = "") -> dict:
+    """The other way from _nest: {"source": {"network": "x"}} -> {"source.network": "x"}."""
+    out: dict = {}
+    for k, v in nested.items():
+        key = f"{prefix}{k}"
+        if isinstance(v, Mapping):
+            out.update(_flat(v, key + "."))
+        else:
+            out[key] = v
+    return out
 
 
 def _nest(flat: Mapping[str, str]) -> dict:
@@ -649,13 +696,17 @@ class Engine:
         if not isinstance(body, dict) or len(body) != 1:
             raise WriteError("The firewall's answer for that row was not in the usual shape. Nothing was changed.")
         (wrapper, form), = body.items()
-        if not isinstance(form, dict) or (not anyone and not _value_of(form.get(cap.key)).startswith("Pazuzu")):
+        own = _value_of(form.get(cap.key)) if isinstance(form, dict) else ""
+        if not isinstance(form, dict) or (not anyone and not (own.startswith("Pazuzu") or own.startswith("PZ-NAT-"))):
             raise WriteError("Pazuzu only changes its own entries. Nothing was changed.")
         if anyone and set(values) - {"allowlists"}:
             raise WriteError("On an entry of yours, Pazuzu only adds to its allow list. Nothing was changed.")
         clean = {k: _clean_text(k, v) for k, v in values.items()}
+        _check_values(cap, {**{k: _value_of(_dig(form, k)) for k in ("descr", "destination.port", "local-port",
+                                                                       "destination.network", "protocol", "target")
+                               if _dig(form, k) is not _MISSING}, **clean}) if cap.id == "dnat_rule" else None
         for k, v in clean.items():
-            node = form.get(k, _MISSING)
+            node = _dig(form, k)                                  # BUILD 587: dotted fields (source.network) too
             if node is _MISSING:
                 raise WriteError(f"This firewall's own form has no field called {k}. Nothing was changed.")
             labels = None if k in cap.free else _option_labels(node)
@@ -664,7 +715,7 @@ class Engine:
                 if len(hit) != 1:
                     raise WriteError(f"{v!r} is not one of the firewall's choices for {k}. Nothing was changed.")
                 clean[k] = hit[0]
-        previous = {k: _value_of(form.get(k)) for k in clean}
+        previous = {k: _value_of(_dig(form, k)) for k in clean}
         paths = {"send": f"{_derive(cap.read, 'set')}/{uuid}", "update": uuid, "get": get_path}
         shown = {k: ("(set, not shown)" if k in cap.secret else v) for k, v in clean.items()}
         name = _value_of(form.get(cap.key))
@@ -676,9 +727,9 @@ class Engine:
             lines.append("A list type this firewall no longer offers is taken out of the entry, if it has one "
                          "(it blocks nothing)")
             lines.append(DNSBL_NOTE)
-        plan = Plan(cap_id, paths, {wrapper: clean}, shown, lines,
+        plan = Plan(cap_id, paths, {wrapper: _nest(clean)}, shown, lines,
                     plan_digest("change-" + cap_id, {"uuid": uuid, "fields": shown}), wrapper)
-        self._previous[plan.digest] = {wrapper: previous}
+        self._previous[plan.digest] = {wrapper: _nest(previous)}
         return plan
 
     def _apply_change(self, cap: Cap, plan: Plan) -> Outcome:
@@ -707,8 +758,8 @@ class Engine:
         try:
             now = self._req("get", plan.paths["get"])
             form = next(iter(now.values()), {}) if isinstance(now, dict) and len(now) == 1 else {}
-            sent = plan.payload[plan.wrapper]
-            out.verified = all(_value_of(form.get(k)) == v for k, v in sent.items() if k not in cap.secret)
+            sent = _flat(plan.payload[plan.wrapper])          # BUILD 589: a nested change (source.network) reads back too
+            out.verified = all(_value_of(_dig(form, k)) == v for k, v in sent.items() if k not in cap.secret)
         except WriteError:
             out.verified = False
         out.lines.append("Read it back and it matches." if out.verified

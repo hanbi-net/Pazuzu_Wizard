@@ -32,6 +32,31 @@ _HOME = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.1
 # network could be allowed. The firewall's own port list still decides (interface_id), this only screens the text.
 _DEVICE = re.compile(r"^[a-z][a-z0-9_.]{0,31}$")
 
+# BUILD 595 (the maintainer, 5 Dec 2026: "add device advice to next build, users will want to know"): what a port is for and what
+# we would do, said on the card. Only ports we can say something true about; the rest keep the plain question.
+ADVICE = {
+    ("tcp", "993"): "Secure mail (reading). Usually safe to allow.",
+    ("tcp", "465"): "Sending mail, encrypted. Usually safe to allow.",
+    ("tcp", "587"): "Sending mail. Usually safe to allow.",
+    ("tcp", "5223"): "Apple's push notifications. Usually safe to allow.",
+    ("tcp", "5228"): "Google's push notifications. Usually safe to allow.",
+    ("tcp", "8883"): "A smart device's cloud link (MQTT, encrypted). Usually safe for that device.",
+    ("tcp", "1883"): "A cloud link without encryption (MQTT). Allow only if its app needs it.",
+    ("tcp", "8443"): "Web traffic on another port, usually an app's own server. Usually safe to allow.",
+    ("tcp", "22"): "Remote sign-in (SSH). Allow only if you know why this device does it.",
+    ("tcp", "23"): "Telnet, an old remote sign-in with no encryption. We would keep this blocked.",
+    ("tcp", "25"): "Mail between mail servers. A home device asking this is often malware. We would keep this blocked.",
+    ("tcp", "445"): "Windows file sharing. Never to the internet. We would keep this blocked.",
+    ("tcp", "3389"): "Remote Desktop to the internet. We would keep this blocked unless you set it up.",
+    ("udp", "3478"): "Video and voice calls (STUN). Usually safe to allow.",
+    ("udp", "19302"): "Google Meet and Duo calls (STUN). Usually safe to allow.",
+}
+
+
+def advice(proto: str, dport: str) -> str:
+    """One short sentence for a port we know, or ""."""
+    return ADVICE.get((str(proto or "").lower(), str(dport or "")), "")
+
 
 def description(src: str, proto: str, dport: str, temp: bool) -> str:
     return (TEMP if temp else KEEP) + f"{src} {proto.lower()}/{dport}"
@@ -72,6 +97,18 @@ def dev_alias_values(mac: str, name: str) -> dict[str, str]:
             "description": "Pazuzu: " + (name or mac)}
 
 
+# BUILD 612 (a running firewall, 16 Dec 2026: Pazuzu's own "any udp out" allows read as DNS, time and QUIC drifted): a UDP allow to the
+# internet is every UDP port but 53 (DNS), 123 (time) and 443 (QUIC), so it never lets a device skip the firewall's
+# resolver, its clock or the QUIC block. One port list, shared with the cameras' rule (iot_cloud).
+UDP_OPEN = "PZ_udp_open"
+UDP_OPEN_RANGES = ("1:52", "54:122", "124:442", "444:65535")
+
+
+def udp_open_alias_values() -> dict:
+    return {"enabled": "1", "name": UDP_OPEN, "type": "port", "content": "\n".join(UDP_OPEN_RANGES),
+            "description": "Pazuzu: UDP to the internet, all but DNS (53), time (123) and QUIC (443)"}
+
+
 def keep_description(kind: str, mac: str, proto: str, dport: str) -> str:
     if kind == "udp":
         return KEEP + f"{mac} any udp out"
@@ -87,7 +124,7 @@ def keep_values(kind: str, iface_id: str, mac: str, proto: str, dport: str, home
             "interface": iface_id, "description": keep_description(kind, mac, proto, dport)}
     if kind == "udp":
         return {**base, "protocol": "UDP", "source_net": dev_alias(mac), "destination_net": "private_networks",
-                "destination_not": "1"}
+                "destination_not": "1", "destination_port": UDP_OPEN}
     if kind == "home":
         return {**base, "protocol": str(proto).upper(), "source_net": home_net, "destination_net": dev_alias(mac),
                 "destination_port": str(dport)}

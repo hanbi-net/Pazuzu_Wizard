@@ -126,7 +126,7 @@ CHANGE_WORDS = {
     "write-time-zone": "The time zone changed", "write-usb-backup": "The USB backup changed", "apply-rules": "Pazuzu's rules put on the firewall",
     "ap-fix": "An access point fixed", "ap-join": "An access point joined", "ap-join-network": "An access point joined a network",
     "ap-passphrase": "A Wi-Fi passphrase changed", "ap-revert": "An access point put back", "ap-vlans": "An access point's networks changed",
-    "trusted_monitor": "A trusted monitor changed", "monitor_page": "The monitoring page switched", "watch": "Watch changed",
+    "trusted_monitor": "A trusted monitor changed", "monitor_page": "The monitoring page switched", "watch": "Watch changed", "photo_mode": "Photo mode switched",
     "resolve_itself": "A device's own DNS changed", "shield-levels": "Packet inspection or the lists switched",
     "keep-on-purpose": "A setting kept on purpose", "keep-taken-back": "A kept setting counts again",
     "newcomer-mine": "A newcomer marked as yours",
@@ -1439,10 +1439,21 @@ class Wizard:
                 "known": saved == fp, "changed": bool(saved and saved != fp)}
 
     # -- jobs: one at a time, output kept for the page
+    # BUILD 619 (a test run, 17 Dec 2026: the manager opened on "the last reading (23:37)", from before the
+    # firewall was reset and set up again, with the VPN "not set up" and steps left): a job that may change the firewall
+    # drops the manager's saved reading, so the manager waits for a fresh one instead of showing one from before the change.
+    READ_ONLY_JOBS = frozenset({"probe", "firmware-check", "internet-test", "manager-unlock"})
+
+    def _forget_manager_reading(self) -> None:
+        try:
+            (self.key_dir / "manager_last_read.json").unlink()
+        except (OSError, TypeError, AttributeError):
+            pass
+
     def _start(self, kind: str, work: Callable[[], dict | None]) -> dict:
         if not self._job_lock.acquire(blocking=False):
             # BUILD 471: the manager's sign-in waiting for its touch is not "something running": wait for it (the touch
-            # it waits for is the one the person is about to give), then go on. Prod pressed a button twice into it.
+            # it waits for is the one the person is about to give), then go on. A live firewall pressed a button twice into it.
             j = getattr(self, "_job", None) or {}
             if not (j.get("kind") == "manager-unlock" and j.get("state") == "running"
                     and self._job_lock.acquire(timeout=float(self.approval_seconds) + 5)):
@@ -1452,6 +1463,9 @@ class Wizard:
                      "result": None, "id": self._job_seq}
         from pazuzu_core import activity
         activity.note(f"Started: {kind}")
+        if kind not in self.READ_ONLY_JOBS:
+            self._forget_manager_reading()
+
 
         origin = getattr(_who, "origin", "wizard")          # who started it: the manager or the setup
         job = self._job                                     # this job's own record, even once a next one has started
@@ -1560,7 +1574,7 @@ class Wizard:
                 self._sync_accounts()
             self.stamp_keys(just_made=True)          # these keys belong to this firewall from now on
             if role is en.READ:
-                # BUILD 608 (the maintainer, the prototype reset, 16 Dec 2026: "we know the default password - why make the user
+                # BUILD 608 (the maintainer, a test box reset, 16 Dec 2026: "we know the default password - why make the user
                 # interact?"): kept for this visit only, never written down: the sign-in was made again here, and whether
                 # it took the factory password. The plugin card uses both (box_state, box_root_install).
                 self._signin_now = {"factory": bool(use_default)}
@@ -3000,6 +3014,8 @@ class Wizard:
         d = {"ip", "password"}. The password (when it has one) is used for this read only and kept nowhere."""
         from pazuzu_core import ap_openwrt as ap
         d = d if isinstance(d, dict) else {}
+        if not str(d.get("ip") or "").strip():         # BUILD 613: an empty box is not "not on your own network"
+            raise WizardError("Type the access point's address first (on a new OpenWrt one it is usually 192.168.1.1), or press Find it.")
         ip = ap.private_address(d.get("ip"))
         if ip is None:
             raise WizardError("Only an address on your own network can be read.")
@@ -3007,6 +3023,47 @@ class Wizard:
             return ap.read(ip, post=self._ap_post(), password=str(d.get("password") or ""))
         except ap.ApError as exc:
             raise WizardError(str(exc))
+
+    SWITCH_KEYS = "switch_keys.json"
+
+    def _switch_opener(self, ip: str, password: str):
+        from pazuzu_core import switch_openwrt as sw
+        pins = self.key_dir / self.SWITCH_KEYS
+        return lambda: sw.Link(ip, password, pins).connect()
+
+    def _lan_mac(self) -> str:
+        """The firewall's own hardware address on its Trusted port, for finding it in a switch's address table."""
+        try:
+            trusted = str(((self.status().get("zones") or {}).get("assignments") or {}).get("trusted", {}).get("device") or "")
+            for r in (self._api_getter()("/api/interfaces/overview/interfaces_info/true") or {}).get("rows") or []:
+                if isinstance(r, dict) and (str(r.get("device")) == trusted or (not trusted and str(r.get("identifier")) == "lan")):
+                    return str(r.get("macaddr") or r.get("macaddr_hw") or "").lower()
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    def switch_read(self, d) -> dict:
+        """BUILD 615: read a managed OpenWrt switch over SSH: its ports, its VLANs, and which port the firewall and the
+        access point are on. d = {"ip", "password", "ap_mac"}. Reads only; the password is used for this and kept nowhere."""
+        if not switch_present():
+            raise WizardError("This copy of Pazuzu does not set up switches.")
+        from pazuzu_core import ap_openwrt as ap, switch_openwrt as sw
+        d = d if isinstance(d, dict) else {}
+        if not str(d.get("ip") or "").strip():
+            raise WizardError("Type the switch's address first (a new OpenWrt one is usually 192.168.1.1).")
+        ip = ap.private_address(d.get("ip"))
+        if ip is None:
+            raise WizardError("Only an address on your own network can be read.")
+        try:
+            got = sw.read(self._switch_opener(ip, str(d.get("password") or "")))
+        except sw.SwitchError as exc:
+            raise WizardError(str(exc))
+        fw, apm = self._lan_mac(), str(d.get("ap_mac") or "").lower()
+        seen = got.get("macs") or {}
+        got.update(ip=ip, firewall_port=seen.get(fw, ""), ap_port=seen.get(apm, "") if apm else "")
+        got["suggest"] = [p for p in dict.fromkeys([got["firewall_port"], got["ap_port"]]) if p]
+        got.pop("macs", None)                       # the page needs the ports, not every device's hardware address
+        return got
 
     def ap_join(self, d) -> dict:
         """Join an access point's own Wi-Fi with a spare radio on this firewall, so the app can reach it to read and roll it
@@ -3853,7 +3910,10 @@ class Wizard:
                 else:
                     left_alone.append(f"{zv.WORDS.get(z, z)} is on {dev}, not on a VLAN, so its Wi-Fi was left where it is.")
             zones = [z for z in zones if z not in homed]
-        if not zones and not ports and not wifi and not kept_tag:
+        # BUILD 617 (a test bench, 16 Dec 2026: "a re-run can't push existing zones to a switch"): a switch read and ticked
+        # is enough on its own; it carries the VLANs the zones already have.
+        sw_only = bool(isinstance(d.get("switch"), dict) and (d["switch"].get("ports") or []) and switch_present())
+        if not zones and not ports and not wifi and not kept_tag and not sw_only:
             raise WizardError(" ".join(left_alone) if left_alone else "Pick at least one zone that has no port.")
         busy = [z for z in [*zones, *ports, *wifi] if isinstance(current.get(z), dict) and current[z].get("device")
                 and current[z].get("state") not in ("unconfigured", None, *BLOCKING_STATES)]
@@ -3920,12 +3980,49 @@ class Wizard:
                 self._remember("network_scrambled", scramble)   # posture flags a not-scrambled network as not-done
             if made and not scramble:
                 lines.append("Network NOT scrambled (testing): fixed, repeatable subnets and VLAN numbers. The manager flags this until you scramble.")
+            sw_in = d.get("switch") if isinstance(d.get("switch"), dict) else None    # BUILD 615: the switch carries the zone VLANs
+            if sw_in and switch_present():
+                from pazuzu_core import ap_openwrt as _apx, switch_openwrt as sw
+                from pazuzu_core.passkey_gate import plan_digest as _pd
+                sw_ip = _apx.private_address(sw_in.get("ip"))
+                carry = [str(x) for x in (sw_in.get("ports") or []) if isinstance(x, str)]
+                try:
+                    have_tags = {int(v["tag"]) for v in (self.ap_vlan_options().get("vlans") or []) if v.get("tag")}
+                except Exception:  # noqa: BLE001 - the ones made in this press still go
+                    have_tags = set()
+                tags_all = sorted({int(t) for t in [*kept_tag.values(), *[f["tag"] for f in made if f.get("tag")]]} | have_tags)
+                if sw_ip and carry and tags_all:
+                    shown = [f"Carry the zone VLANs on the switch at {sw_ip}", f"VLANs {', '.join(map(str, tags_all))} tagged on "
+                             + ", ".join(carry), "VLAN 1 stays untagged on every port",
+                             f"Its network restarts; it puts the old settings back by itself unless Pazuzu confirms within {sw.APPLY_TIMEOUT} seconds"]
+                    if self.window_gate(_pd("switch-trunk", {"ip": sw_ip, "tags": tags_all, "ports": sorted(carry)}), shown):
+                        try:
+                            got_sw = sw.trunk(self._switch_opener(sw_ip, str(sw_in.get("password") or "")), tags_all, carry,
+                                              say=lambda t: print("Switch: " + t))
+                            if got_sw.get("changed"):
+                                lines.append("Switch: " + "; ".join(got_sw["made"]) + ". Ports nobody picked carry no zone.")
+                            lines += ["Switch: " + k for k in got_sw.get("keep") or []]
+                        except sw.SwitchError as exc:
+                            lines.append(f"Switch: not changed: {exc}")
+                    else:
+                        lines.append("Switch: not approved with a passkey, so it was left as it is.")
             ap_in = d.get("ap") if isinstance(d.get("ap"), dict) else None   # same pass: fold an OpenWrt access point onto the zones just made
             if ap_in:
                 from pazuzu_core import ap_openwrt as apx
                 ap_ip = apx.private_address(ap_in.get("ip"))
                 ap_pw = str(ap_in.get("password") or "")
                 ap_post = self._ap_post()        # PC-direct, or through the box when the firewall joined it on a radio
+                root_new = str(ap_in.get("root_password") or "")
+                if root_new and not ap_pw and ap_ip:
+                    # BUILD 616 (a test bench, 16 Dec 2026: "root still has no password after the wizard"): the strong one the
+                    # card showed is set first, so everything after signs in with it (and its setup network can go)
+                    try:
+                        apx.set_root_password(ap_ip, root_new, "", post=ap_post)
+                        ap_pw = root_new
+                        lines.append("Access point: its root has the strong password the card showed. Pazuzu does not keep "
+                                     "it, so keep the copy you wrote down.")
+                    except apx.ApError as exc:
+                        lines.append(f"Access point: its root password was not set ({exc}); set one on its own page.")
                 zone_tag = {**kept_tag, **{f["zone"]: f["tag"] for f in made if f.get("tag")}}   # BUILD 556: a VLAN a zone already had counts
                 # Preferred: CREATE the firewall's zone Wi-Fi on the access point, each on the zone's just-chosen (scrambled)
                 # VLAN. networks = [{zone, ssid, passphrase, radio}]. Management is never among them (the wizard leaves it out).
@@ -3970,6 +4067,20 @@ class Wizard:
                             lines.append("Access point: IPv6 switched off.")
                         if got.get("dhcp_off"):
                             lines.append("Access point: it no longer hands out addresses; the firewall does, on the VLAN.")
+                        tw, sp = got.get("trunk_why"), got.get("spare") or []           # BUILD 616: the uplink only
+                        if tw == "one":
+                            lines.append("Access point: the zones ride only its port to the network (%s)%s." % (
+                                ", ".join(got.get("trunk") or []), "; its other ports (%s) stay on your Home network and carry no zone"
+                                % ", ".join(sp) if sp else ""))
+                        elif tw == "several":
+                            lines.append("Access point: more than one of its ports has a cable, so the zones ride those (%s); "
+                                         "its empty ports carry no zone." % ", ".join(got.get("trunk") or []))
+                        elif tw == "unknown":
+                            lines.append("Access point: it did not say which port has the cable, so every port carries the "
+                                         "zones. Unplug what does not belong in its spare ports.")
+                        if got.get("setup_removed"):                                    # BUILD 614
+                            lines.append("Access point: its setup network “%s” is removed; it was only there to reach it "
+                                         "before the firewall held it." % got["setup_removed"])
                         tag_zone = {int(t): z for z, t in zone_tag.items()}
                         self._note_zone_wifi({("trusted" if m["tag"] is None else tag_zone.get(int(m["tag"]))):
                                               {"ssid": str(m["ssid"]), "where": "ap"} for m in got.get("made") or []})
@@ -4007,7 +4118,7 @@ class Wizard:
         return self._start("write-zone-vlans", work)
 
     def _ap_hold(self, ap_ask) -> list:
-        """BUILD 609 (the prototype, 16 Dec 2026): the access point being set up in this press, by its address and hardware
+        """BUILD 609 (a test box, 16 Dec 2026): the access point being set up in this press, by its address and hardware
         address, so a move of the address handout to Kea reserves the address it has (it restarts its network during its
         own change and took a new one). Its hardware address is the one the page found it by, or the firewall's own list
         of devices. [] when it is not known; the move then goes as before."""
@@ -7484,6 +7595,51 @@ class Wizard:
 
         return self._start("watch", work)
 
+    def photo_state(self) -> dict:
+        """Plugin 0.7.59: photo mode on the box's own screen. {"can", "on", "why"}. Reads only."""
+        box = self._acts.source.box if getattr(self, "_acts", None) is not None else None
+        if box is None or not self._box_up() or not box.can("photo_mode"):
+            return {"can": False, "on": False, "why": "This needs the Pazuzu plugin, version 0.7.59 or newer."}
+        got = box.photo_status()
+        if got is None:
+            return {"can": False, "on": False, "why": "The plugin did not say."}
+        return {"can": True, "on": bool(got.get("on")), "why": ""}
+
+    def photo_mode(self, d) -> dict:
+        """BUILD 624 / plugin 0.7.59 (the maintainer, 17 Dec 2026: "ask box for demo mode", "go"): photo mode on the box's own
+        screen. The box's real readings, with device names shown as what they are, addresses cut to their last part, no
+        Screen PIN and no taps that ask the phone. It changes nothing on the firewall. One passkey, like every change."""
+        from pazuzu_core.passkey_gate import plan_digest
+        d = d if isinstance(d, dict) else {}
+        on = d.get("on")
+        if not isinstance(on, bool):
+            raise WizardError("That was not understood.")
+        if not self._can_change():
+            raise WizardError("Register your passkey first.")
+        st = self.photo_state()
+        if not st["can"]:
+            raise WizardError(st["why"])
+        box = self._acts.source.box
+
+        def work() -> dict:
+            lines = (["Put the box's own screen in photo mode",
+                      "Device names show as what they are (Phone, Computer, TV), addresses only their last part",
+                      "No Screen PIN, no phone code, and a tap asks your phone for nothing",
+                      "Nothing on the firewall changes"] if on else
+                     ["Take the box's own screen out of photo mode", "Names, addresses and the Screen PIN show again"])
+            if not self.window_gate(plan_digest("photo-mode", {"on": "1" if on else "0"}), lines):
+                raise WizardError("Not approved with a passkey. Nothing was changed.")
+            try:
+                got = box.photo_set(on)
+            except Exception as exc:
+                raise WizardError("The plugin did not answer: " + _plain_firewall(exc))
+            if not got.get("ok"):
+                raise WizardError(str(got.get("error") or "The plugin did not do it."))
+            return {"lines": ["Photo mode is on. The box's screen changes within a few seconds."] if on else
+                             ["Photo mode is off."], "can_undo": False}
+
+        return self._start("photo_mode", work)
+
     def _monitor_page(self) -> dict:
         """Plugin 0.7.44: the page a trusted monitor reads on the box (/monitor.json). {"can", "on", "why"}. Reads only."""
         box = self._acts.source.box if getattr(self, "_acts", None) is not None else None
@@ -9542,6 +9698,7 @@ class Wizard:
                                         [r["card"] for r in out["radios"] if r["free"]], taken)
         except Exception:  # noqa: BLE001
             out["suggest"] = {}
+        out["switch_available"] = switch_present()  # BUILD 615: the switch card (closed parts)
         try:                                       # BUILD 499: which DHCP server hands out addresses ("kea", "dnsmasq", "")
             out["dhcp_server"] = self._dhcp_server(self._api_getter())
         except Exception:  # noqa: BLE001
@@ -11298,6 +11455,12 @@ class ManagerActions:
     def watch_change(self, d):
         return self._call(self.w.watch_change, d)
 
+    def photo_state(self):
+        return self._call(self.w.photo_state)
+
+    def photo_mode(self, d):
+        return self._call(self.w.photo_mode, d)
+
     def levels_state(self):
         return self._call(self.w.levels_state)
 
@@ -11721,6 +11884,16 @@ BETA_MANAGER_TEST_ONLY = True
 BETA_PLUGIN_HIDDEN = True       # BUILD 513: beta 1 shows no plugin steps (see Wizard._plugin_offered)
 
 
+def switch_present() -> bool:
+    """BUILD 615: is the switch programming in this build? It is kept closed (the maintainer, 16 Dec 2026), so a public copy
+    leaves switch_openwrt.py out and the wizard offers no switch card."""
+    import importlib.util
+    try:
+        return importlib.util.find_spec("pazuzu_core.switch_openwrt") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def kids_present() -> bool:
     """BUILD 539: is KidsNet in this build? A public copy leaves kids_net.py out (the maintainer, 14 Nov 2026: "For now"), and
     then the wizard offers no KidsNet: no row for it, no card."""
@@ -11738,7 +11911,7 @@ def plugin_present() -> bool:
         return importlib.util.find_spec("hanbi_box") is not None
     except (ImportError, ValueError):
         return False
-BUILD = 612
+BUILD = 625
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -11798,7 +11971,9 @@ a.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 22px;bord
 .tiles{display:flex;gap:16px;margin-bottom:20px}.tiles.wrap{flex-wrap:wrap}.tiles.wrap .tile{flex:1 1 180px}.tile.done{border-color:var(--accfg)}.tile{flex:1;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px}
 .big{font-size:38px;font-weight:700;line-height:1}
 .bar{display:flex;align-items:center;gap:16px;padding:16px 20px;border-radius:14px;background:var(--card);border:1px solid var(--line)}
-.bar .grow{flex-grow:1;color:var(--mut);font-size:14px}
+.bar .grow{flex:1 1 240px;color:var(--mut);font-size:14px}
+.bar{flex-wrap:wrap}.bar>button{flex-shrink:0;white-space:nowrap}.btnrow button{white-space:nowrap}
+.inrow{display:flex;gap:8px;align-items:stretch}.inrow>input{flex:1 1 auto;min-width:0}.inrow>button{flex-shrink:0;white-space:nowrap}
 pre{margin:0;white-space:pre-wrap;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;color:var(--mut)}
 #err{color:var(--bad);min-height:1.5rem;margin:10px 0}
 .livebox{margin-top:28px;border:1px solid var(--line,#d8dee4);border-radius:12px;padding:10px 14px}
@@ -12091,7 +12266,7 @@ function fold(title, ...nodes){
   nodes.filter(Boolean).forEach(n=>d.append(n));
   return d;
 }
-// BUILD 607 (the maintainer, the prototype, 16 Dec 2026: "2 of 9 could all disappear when done ... all can declutter when
+// BUILD 607 (the maintainer, a test box, 16 Dec 2026: "2 of 9 could all disappear when done ... all can declutter when
 // addressed"): a card whose job is done becomes one line with a tick, the card itself one tap away. Its data- marks stay.
 function settle(card, line, key){
   const d=el('details',undefined,'card fold'); d.dataset.fold='1'; d.dataset.settled='1';
@@ -12165,8 +12340,11 @@ async function kidsCard(body, st){
   c.append(el('p','Free during the beta; a paid feature later.','mut'));
   c.append(el('p', k.plugin ? 'Bedtime and Pause KidsNet are set from the Pazuzu app.' : 'Bedtime and Pause KidsNet come with the plugin; without it KidsNet is filtered all day.','mut'));
   c.append(bar('',go));
-  body.append(c);
-  const wr=writeResult(st,['write-kids-net']); if(wr) body.append(wr);
+  const wr=writeResult(st,['write-kids-net']);
+  // BUILD 616 (a test box, 16 Dec 2026: "shouldn't see that page after i set up kidsnet (still clunky)"): once its
+  // filter is set, KidsNet is one line with a tick, its card and what was done one tap away
+  if(s.done){ if(wr) c.append(wr); body.append(c); settle(c, 'KidsNet: filtered by '+(cur?cur.name:'its family DNS service'), 'kids'); return; }
+  body.append(c); if(wr) body.append(wr);
 }
 function writeResult(st, kinds){
   const j=st.job; if(!j || !j.kind || !j.kind.startsWith('write-') || j.state!=='done') return null;
@@ -12176,7 +12354,7 @@ function writeResult(st, kinds){
   const WHAT={'write-ddns':'Your home\u2019s name is saved on the firewall, which keeps it pointed at your home.','write-vpn':'The VPN is set up on the firewall.','write-peer':'This phone or computer is added to the VPN.','write-kids-net':'KidsNet\u2019s filter is set.','write-user':'Your own admin sign-in is made.'};
   if(WHAT[j.kind] && j.kind!=='write-undo') c.append(el('p',WHAT[j.kind]));
   // BUILD 525: a job that saves several settings said "Saved / Read it back / Applied" once for each; each is said once, with how many
-  // BUILD 607 (the maintainer, the prototype, 16 Dec 2026: "5 times?"): that read like five tries. The three checks every setting gets
+  // BUILD 607 (the maintainer, a test box, 16 Dec 2026: "5 times?"): that read like five tries. The three checks every setting gets
   // are one sentence about all of them; anything else the job said is listed as before.
   const all=(j.lines||[]).map(String), cnt=t=>all.filter(x=>x===t).length;
   const SAVED='Saved on the firewall.', READ='Read it back and it matches.', APPLIED='Applied.';
@@ -12396,7 +12574,7 @@ async function signIn(body, st, role){
   if(st.light && !write && !ui.done.intro){
     const ic=el('div',undefined,'card'); ic.append(el('h2','Hang in with us'),
       el('p','To have proper security, this firewall has to be made your own: set up for your network, your devices and your passwords, not left the way it came. We will walk you through every step.','mut'),
-      el('p','This takes about 30 minutes, a little longer if the firewall needs an update. Most of that is waiting while the firewall downloads or restarts. There are nine steps, listed down the left, and every one is needed for a correct setup. When you reach Finish, you are all set.','mut'));
+      el('p','This takes about 15 minutes, a little longer if the firewall needs an update. Most of that is waiting while the firewall downloads or restarts. There are nine steps, listed down the left, and every one is needed for a correct setup. When you reach Finish, you are all set.','mut'));
     const gi=el('button','Got it','quiet'); gi.onclick=()=>{ ui.done.intro=true; saveUi(); refresh().catch(fail); }; ic.append(gi); body.append(ic);
   }
   const row=el('div',undefined,'row');
@@ -13105,7 +13283,7 @@ function pluginCard(bs, title){
     // 3. the buttons and the fold each get their own row.
     let into=pc;
     if(bs.known_silent && !bs.aboard && bs.reset_seen && !bs.command){
-      // BUILD 608 (the maintainer, the prototype reset, 16 Dec 2026): the sign-in had to be made again, so the firewall was reset or
+      // BUILD 608 (the maintainer, a test box reset, 16 Dec 2026): the sign-in had to be made again, so the firewall was reset or
       // reinstalled and there is nothing to start: say that, and put it on again (with no password to type when the
       // sign-in took the factory one).
       pc.dataset.knownSilent='1'; pc.dataset.resetSeen='1';
@@ -13472,12 +13650,29 @@ async function hotspotCard(body, bs){
     c.append(el('p', hs.stage==='set' ? 'The port is switched on, but the phone has not let the firewall join yet.' : 'The firewall has joined the phone. The order of the two connections is not set yet.'));
     c.append(el('p','On the phone, switch the hotspot on and keep its screen open (an iPhone stops the hotspot a minute after the last visitor leaves). Then press Finish.','mut'));
     const fin=el('button','Finish, with passkey'); fin.onclick=()=>act(fin, async()=>{ await post('/api/hotspot/finish',{}); }); c.append(fin);
+    // BUILD 613 (a test box, 16 Dec 2026: "if it did it shouldn't ask for the setup anymore"): once it is set up, the
+    // name and password are not asked again; a different phone is one press away
+    if(!ui.hsChange){ const ch=el('button','Use a different phone','quiet'); ch.style.marginLeft='8px'; ch.onclick=()=>{ ui.hsChange=true; refresh().catch(fail); }; c.append(ch); body.append(c); return; }
   }
   c.append(el('p', hs.reuse ? 'The firewall already has a Wi-Fi device from an earlier try. It will be pointed at this hotspot.' : 'The firewall’s Wi-Fi card will join this hotspot.'));
   c.append(means('the firewall joins your phone’s hotspot the way any device joins Wi-Fi, so type the name and password exactly as the phone shows them.'));
   const ssid=el('input'); ssid.type='text'; ssid.autocomplete='off'; ssid.maxLength=32; ssid.placeholder='The hotspot’s name, as the phone shows it'; ssid.value=ui.hsSsid||hs.ssid||''; ssid.oninput=()=>{ ui.hsSsid=ssid.value; };
   const pw=el('input'); pw.type='password'; pw.autocomplete='off'; pw.maxLength=63; pw.placeholder='The hotspot’s password';
-  c.append(ssid, pw);
+  // BUILD 613 (the maintainer: "should have a scan option", "hotspot password needs a reveal"): pick the hotspot from what is nearby,
+  // and see the password before it is sent
+  const scan=el('button','Scan for it','quiet'); scan.type='button'; scan.dataset.hsScan='1';
+  const seen=el('div'); seen.dataset.hsSeen='1';
+  const drawSeen=()=>{ seen.replaceChildren(); const r=ui.hsScan; if(!r) return;
+    const nets=(r.networks||[]).filter(n=>n.name);
+    if(!nets.length){ seen.append(el('p',r.why||'No Wi-Fi networks seen nearby. Switch the hotspot on, keep its screen open, and scan again.','mut')); return; }
+    seen.append(el('p','Seen nearby, strongest first. Pick the phone’s hotspot:','mut'));
+    const row=el('div',undefined,'btnrow'); nets.slice(0,8).forEach(n=>{ const b=el('button',n.name+(typeof n.signal==='number'?' ('+n.signal+'%)':''),'quiet'); b.type='button'; b.style.margin='0 8px 8px 0'; b.onclick=()=>{ ssid.value=n.name; ui.hsSsid=n.name; pw.focus(); }; row.append(b); }); seen.append(row); };
+  scan.onclick=()=>act(scan, async()=>{ ui.hsScan=await post('/api/ap/scan',{}); drawSeen(); });
+  const show=el('button','Show','quiet'); show.type='button'; show.dataset.hsShow='1';
+  show.onclick=()=>{ const hid=pw.type==='password'; pw.type=hid?'text':'password'; show.textContent=hid?'Hide':'Show'; };
+  const nameRow=el('div',undefined,'inrow'); nameRow.append(ssid, scan);
+  const pwRow=el('div',undefined,'inrow'); pwRow.append(pw, show);
+  c.append(nameRow, seen, pwRow); drawSeen();
   c.append(hotspotHowTo('Before you press Set it up'));
   c.append(el('p','The passkey shows every change before it is made: a Wi-Fi device, a port, a check of the main internet gateway, default gateway switching, and the order of the two connections. The password is used once and is not kept.','mut'));
   const go=el('button','Set it up, with passkey'); go.onclick=()=>act(go, async()=>{ const p=pw.value; pw.value=''; ui.hsChange=false; await post('/api/hotspot/set',{ssid:ssid.value, passphrase:p}); }); c.append(go);
@@ -13819,7 +14014,7 @@ function installerForm(c, why, after){
 // Zenarmor's own setup is five screens on the firewall. This says what each one asks and what to pick, taken from Zenarmor's
 // and OPNsense's documentation. Zenarmor does its own hardware check on screen 2 and has the last word.
 function zenarmorWalk(hw){
-  // BUILD 606 (the maintainer, 15 Dec 2026, the prototype: "directions need more thought", "no mention of the database choice",
+  // BUILD 606 (the maintainer, 15 Dec 2026, a test box: "directions need more thought", "no mention of the database choice",
   // "can the continue take you back"): Zenarmor's five screens as they are today (Welcome, Subscription, Database
   // Settings, Interface Settings, Finish), one short step each, the pick said outright, and this page notices when
   // Zenarmor is running so nobody has to come back and say so.
@@ -14464,7 +14659,7 @@ async function apOnboard(body, st){
     }
     jnBox=jn; }
   if(ui.apRead){
-    // BUILD 609 (the maintainer, the prototype, 16 Dec 2026: "hit read it and nothing happened", "the read it buttons stay and cause
+    // BUILD 609 (the maintainer, a test box, 16 Dec 2026: "hit read it and nothing happened", "the read it buttons stay and cause
     // confusion"): once read, the finding part is one line with one quiet way to read another; what was read follows
     // straight under it, in this card.
     const rd=el('div',undefined,'opt'); rd.dataset.apReadDone='1'; const rm=el('div',undefined,'grow');
@@ -14531,7 +14726,10 @@ async function apOnboard(body, st){
     box.append(el('p','When the access point is on your VLANs, hand the spare radio back to its other roles:','mut'), bar('', rel)); }
   { box.append(el('h3','When you set it up'));
     const f6=el('label'); f6.style.display='block'; f6.style.margin='4px 0 2px'; const cb6=el('input'); cb6.type='checkbox'; cb6.checked=ui.apIpv6Off!==false; cb6.onchange=()=>{ ui.apIpv6Off=cb6.checked; }; f6.append(cb6, document.createTextNode(' Switch IPv6 off on it (part of the baseline)')); box.append(f6);
-    const fd=el('label'); fd.style.display='block'; fd.style.margin='2px 0 6px'; const cbd=el('input'); cbd.type='checkbox'; cbd.checked=ui.apDhcpOff!==false; cbd.onchange=()=>{ ui.apDhcpOff=cbd.checked; }; fd.append(cbd, document.createTextNode(' Stop it handing out addresses — the firewall does, on the VLAN')); box.append(fd); }
+    const fd=el('label'); fd.style.display='block'; fd.style.margin='2px 0 6px'; const cbd=el('input'); cbd.type='checkbox'; cbd.checked=ui.apDhcpOff!==false; cbd.onchange=()=>{ ui.apDhcpOff=cbd.checked; }; fd.append(cbd, document.createTextNode(' Stop it handing out addresses — the firewall does, on the VLAN')); box.append(fd);
+    if(r.no_password){   // BUILD 616: the strong password above goes on its root in the same press, written down first
+      const fr=el('label'); fr.style.display='block'; fr.style.margin='2px 0 6px'; fr.dataset.apSetRoot='1'; const cbr=el('input'); cbr.type='checkbox'; cbr.checked=ui.apSetRoot!==false; cbr.onchange=()=>{ ui.apSetRoot=cbr.checked; };
+      fr.append(cbr, document.createTextNode(' Give its root the strong password shown above. Write it down first: Pazuzu does not keep it.')); box.append(fr); } }
   box.append(el('p','Next, under Zones with no port, its Wi-Fi zones are already set to live on it. Add these makes them.','mut'));
   card.append(box);
   if(ui.apJustRead){ ui.apJustRead=false; setTimeout(()=>{ try{ card.scrollIntoView({block:'start', behavior:'smooth'}); }catch(e){} },0); }
@@ -14630,7 +14828,7 @@ async function zonesStep(body, st, job){
         if(has && ui.apRead && /^vlan/.test(aD) && (z==='iot'||z==='guest'||z==='kids'||z==='dmz') && [...sel.options].some(o=>o.value.startsWith('ap:'))){
           sel.disabled=false; sel.dataset.onAp='1'; sel.title='';
           [...sel.options].forEach(o=>{ const ok=o.value===''||o.value.startsWith('ap:'); o.hidden=!ok; o.disabled=!ok; if(o.value==='') o.textContent='Leave as it is'; });
-          // BUILD 610 (the prototype, 16 Dec 2026: "Wi-Fi zones are set to live on the access point" over two rows left
+          // BUILD 610 (a test box, 16 Dec 2026: "Wi-Fi zones are set to live on the access point" over two rows left
           // as they were, and Add these greyed out): Smart devices and Guests go on the access point by default, as a zone
           // without a network does; the 2.4 GHz radio first.
           const rs=(ui.apRead.radios)||[]; const r24=rs.find(x=>/2\.?4/.test(x.band||''))||rs[0];
@@ -14645,6 +14843,33 @@ async function zonesStep(body, st, job){
       show(); };
     card.querySelectorAll('select').forEach(sel=>sel.addEventListener('change',()=>setTimeout(suggest,0))); suggest();
     vc.append(tbl2);
+    if(data.switch_available){   // BUILD 615 (the maintainer, 16 Dec 2026: "1-3"): the switch carries the zone VLANs
+      const sc=el('div',undefined,'card'); sc.dataset.switchCard='1'; sc.append(el('h3','Your switch (optional)'));
+      if(!ui.swRead){
+        sc.append(el('p','A managed OpenWrt switch between the firewall and your access point has to carry the zones’ VLANs. Pazuzu tags them only on the ports that need them and leaves VLAN 1 untagged on every port.','mut'));
+        const ip=el('input'); ip.placeholder='The switch’s address, e.g. 192.168.1.20'; ip.value=ui.swIp||''; ip.oninput=()=>{ ui.swIp=ip.value; };
+        const pw=el('input'); pw.type='password'; pw.placeholder='The switch’s root password'; pw.autocomplete='off';
+        const show=el('button','Show','quiet'); show.type='button'; show.onclick=()=>{ const h=pw.type==='password'; pw.type=h?'text':'password'; show.textContent=h?'Hide':'Show'; };
+        const r1=el('div',undefined,'inrow'); r1.append(ip); const r2=el('div',undefined,'inrow'); r2.append(pw, show);
+        const go=el('button','Read it'); go.dataset.switchRead='1';
+        go.onclick=()=>act(go, async()=>{ const apMac=(((ui.apFound&&ui.apFound.found)||[]).find(a=>ui.apRead&&a.ip===ui.apRead.ip)||{}).mac||'';
+          ui.swRead=await post('/api/switch/read',{ip:(ip.value||'').trim(), password:pw.value, ap_mac:apMac}); ui.swPw=pw.value; ui.swPick=null; });
+        sc.append(r1, r2, go);
+      } else {
+        const r=ui.swRead; sc.append(el('p','✓ Read: '+(r.model||'switch')+' at '+r.ip+(r.release?' ('+r.release+')':''),'mut'));
+        if(!ui.swPick) ui.swPick=new Set(r.suggest||[]);
+        if(!(r.ports||[]).length){ const np=el('p','Pazuzu couldn’t read the switch’s ports, so it can’t carry the zones yet. Nothing was changed on it.'); np.dataset.switchNoPorts='1'; sc.append(np); }   // BUILD 617: not a heading with nothing under it
+        else {
+        sc.append(el('p','Tick the ports that carry the zones: the firewall’s'+(r.firewall_port?' ('+r.firewall_port+')':'')+' and the access point’s'+(r.ap_port?' ('+r.ap_port+')':'')+'. The others carry only VLAN 1.'+((!r.firewall_port&&!r.ap_port&&(r.link||[]).length)?' Pazuzu couldn’t tell which is which; the ports with a cable in are marked.':'')));
+        const row=el('div'); row.dataset.switchPorts='1';
+        (r.ports||[]).forEach(p=>{ const lab=el('label'); lab.style.marginRight='14px'; lab.style.whiteSpace='nowrap'; const cb=el('input'); cb.type='checkbox'; cb.checked=ui.swPick.has(p);
+          cb.onchange=()=>{ cb.checked?ui.swPick.add(p):ui.swPick.delete(p); vc.dispatchEvent(new Event('change')); };
+          const tag=p===r.firewall_port?' (firewall)':p===r.ap_port?' (access point)':(r.link||[]).includes(p)?' · cable in':''; lab.append(cb, document.createTextNode(' '+p+tag)); row.append(lab); });
+        sc.append(row); }
+        const again=el('button','Read another','quiet'); again.onclick=()=>{ ui.swRead=null; ui.swPick=null; refresh().catch(fail); }; sc.append(again);
+      }
+      vc.append(sc);
+    }
     if(ui.apRead){
       const hint=el('div',undefined,'mut'); hint.style.margin='8px 0'; hint.style.fontSize='13px';
       hint.textContent='Wi-Fi zones are set to live on the access point you read ('+((ui.apRead.model)||'access point')+'). Pick a firewall radio instead if you\u2019d rather.';
@@ -14660,7 +14885,7 @@ async function zonesStep(body, st, job){
       dc.append(el('p','Addresses move from dnsmasq to Kea. Your ranges and fixed addresses come along, and Undo puts dnsmasq back.','mut'));
       vc.append(dc);
     }
-    // BUILD 607 (the maintainer, the prototype, 16 Dec 2026: "add these/set these up are redundant, no?"): one button. What it will add
+    // BUILD 607 (the maintainer, a test box, 16 Dec 2026: "add these/set these up are redundant, no?"): one button. What it will add
     // is listed above it as the picks change (BUILD 587's plain words, kept), so the one press is the decision.
     const mk=el('button','Add these'); mk.dataset.zonesAdd='1';
     const gather=()=>{ const ports={}, zones=[], wifi={}, apNets=[];
@@ -14673,7 +14898,8 @@ async function zonesStep(body, st, job){
       const cards=Object.values(wifi).map(w=>w.card); if(new Set(cards).size!==cards.length) throw new Error('The same Wi-Fi card is picked for two zones; each card hosts one network.');
       for(const [z,w] of Object.entries(wifi)){ if(!w.ssid) throw new Error((ZONE_NAMES[z]||z)+': give the Wi-Fi a name.'); if(w.passphrase.length<8||w.passphrase.length>63) throw new Error((ZONE_NAMES[z]||z)+': a Wi-Fi password must be 8 to 63 characters.'); }
       for(const n of apNets){ if(!n.ssid) throw new Error((ZONE_NAMES[n.zone]||n.zone)+': give the access point Wi-Fi a name.'); if(n.passphrase.length<8||n.passphrase.length>63) throw new Error((ZONE_NAMES[n.zone]||n.zone)+': a Wi-Fi password must be 8 to 63 characters.'); }
-      if(!used.length&&!zones.length&&!cards.length) throw new Error('Pick a port, a Wi-Fi card, a VLAN, or the access point for at least one zone.');
+      const swOnly=!!(ui.swRead && ui.swPick && ui.swPick.size);   // BUILD 617: a re-run can bring a switch into line with the zones it already has
+      if(!used.length&&!zones.length&&!cards.length&&!swOnly) throw new Error('Pick a port, a Wi-Fi card, a VLAN, or the access point for at least one zone.');
       return {ports, zones, wifi, apNets}; };
     const homeDev=picks.trusted||((st.zones&&st.zones.assignments&&st.zones.assignments.trusted)||{}).device||'your Home port';
     const portWords=d=>{ const p=spare.find(x=>x.device===d); return p?(p.label+(p.link?' ('+p.link+')':' (no cable in it)')):d; };
@@ -14686,17 +14912,32 @@ async function zonesStep(body, st, job){
     const cf=el('div',undefined,'card'); cf.dataset.zonesConfirm='1';
     const drawPlan=()=>{ cf.replaceChildren(); let g=null; try{ g=gather(); }catch(e){ cf.append(el('p',(e&&e.message)||String(e),'mut')); mk.disabled=true; return; }
       mk.disabled=false; const adds=addsOf(g);
+      if(!adds.length){   // BUILD 617: only the switch: no new networks, the zones it already has go on it
+        cf.append(el('h3','Pazuzu will put your zones on the switch'));
+        cf.append(el('p','No new networks are made. The switch at '+ui.swRead.ip+' carries the VLANs your zones already have on '+[...ui.swPick].join(', ')+'; VLAN 1 stays untagged on every port.'));
+        cf.append(el('p','Nothing is changed until you press Add these.','mut')); return; }
       cf.append(el('h3','Pazuzu will add '+adds.length+(adds.length===1?' network':' networks')+' to this firewall'));
+      // BUILD 613 (the maintainer: "it should be clear that they are setting up new networks for this secure configuration")
+      cf.append(el('p','These are new networks, made for this setup: each kind of device gets one of its own, so a smart plug or a guest’s phone cannot reach your computers. Your home network keeps working as it is.'));
       const ul=el('ul'); adds.forEach(a=>ul.append(el('li',a))); cf.append(ul);
+      // BUILD 614 (a test box, 16 Dec 2026: Add these went first and the access point was read after, so it got
+      // nothing): Wi-Fi zones with no access point read go on this firewall's own card, and the plan says so first
+      if(Object.keys(g.wifi).length && !ui.apRead){ const w=el('p'); w.dataset.noApRead='1'; w.style.color='var(--warn,#e0b040)';
+        w.textContent='These Wi-Fi networks go on this firewall’s own Wi-Fi card. If an access point should carry them, read it first (Read it or Find it, in the access point card above): then they go on it instead.'; cf.append(w); }
+      if(ui.swRead && ui.swPick && ui.swPick.size) cf.append(el('p','The switch at '+ui.swRead.ip+' carries the zones’ VLANs on '+[...ui.swPick].join(', ')+'; VLAN 1 stays untagged on every port.'));
+      if(ui.apRead && ui.apRead.setup_network && g.apNets.length) cf.append(el('p','Its setup network “'+ui.apRead.setup_network+'” is removed in the same change: it is only there to reach the access point before the firewall holds it.','mut'));
       cf.append(el('p','Nothing is added until you press Add these.','mut')); };
     vc.addEventListener('change',drawPlan); vc.addEventListener('input',drawPlan);
     mk.onclick=()=>{ $('err').textContent=''; let g; try{ g=gather(); }catch(e){ fail(e); return; }
       const {ports, zones, wifi, apNets}=g;
       act(mk, async()=>{
         const apMac=(((ui.apFound&&ui.apFound.found)||[]).find(a=>ui.apRead&&a.ip===ui.apRead.ip)||{}).mac||'';   // BUILD 609: so the move to Kea keeps its address
-        const ap = (ui.apRead && apNets.length) ? {ip:ui.apRead.ip, mac:apMac, password:ui.apPwSent||'', networks:apNets, ipv6_off:ui.apIpv6Off!==false, dhcp_off:ui.apDhcpOff!==false} : null;
+        const rootNew=(ui.apRead && ui.apRead.no_password && ui.apSetRoot!==false && !ui.apPwSent) ? (ui.apStrongPw||'') : '';   // BUILD 616
+        const ap = (ui.apRead && apNets.length) ? {ip:ui.apRead.ip, mac:apMac, password:ui.apPwSent||'', root_password:rootNew, networks:apNets, ipv6_off:ui.apIpv6Off!==false, dhcp_off:ui.apDhcpOff!==false} : null;
+        if(ap && rootNew) ui.apPwSent=rootNew;
         ui.sawZoneVlans=false;
-        await post('/api/zones/vlans',{zones:zones,ports:ports,wifi:wifi,scramble:ui.scramble!==false,ap:ap,trusted:picks.trusted||'',dhcp:data.dhcp_server==='dnsmasq'?(ui.dhcpPick||'kea'):null}); await refresh(); }); };   // BUILD 450: the Trusted port as picked above, saved or not
+        const sw=(ui.swRead && ui.swPick && ui.swPick.size) ? {ip:ui.swRead.ip, password:ui.swPw||'', ports:[...ui.swPick]} : null;   // BUILD 615
+        await post('/api/zones/vlans',{zones:zones,ports:ports,wifi:wifi,scramble:ui.scramble!==false,ap:ap,switch:sw,trusted:picks.trusted||'',dhcp:data.dhcp_server==='dnsmasq'?(ui.dhcpPick||'kea'):null}); await refresh(); }); };   // BUILD 450: the Trusted port as picked above, saved or not
     // BUILD 515 (the maintainer, live disc on plain 26.7): said here, before the button, when this firewall's port form cannot do it
     // BUILD 516 (the maintainer, 12 Nov 2026: "set these up should just be update (a dead end requiring back)", "let them update"):
     // when this firewall's port form cannot do it, the button here IS the update, on a live disc too.
@@ -15473,6 +15714,7 @@ def make_handler(wizard: Wizard, port_getter: Callable[[], int]):
             "/api/ap/find": lambda d: wizard.ap_find(),
             "/api/ap/scan": lambda d: wizard.ap_wifi_scan(),
             "/api/ap/read": lambda d: wizard.ap_read(d),
+            "/api/switch/read": lambda d: wizard.switch_read(d),
             "/api/ap/join": lambda d: wizard.ap_join(d),
             "/api/ap/options": lambda: wizard.ap_vlan_options(),
             "/api/ap/vlans": lambda d: wizard.ap_vlans_start(d),

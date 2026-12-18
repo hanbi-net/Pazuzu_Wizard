@@ -726,6 +726,25 @@ class BoxLink:
         got = (self._poster or self._http_post)(self.url, self.token, "/split_dns", {"action": action})
         return got if isinstance(got, dict) else {"ok": False, "error": "The plugin gave no answer."}
 
+    def photo_status(self) -> dict | None:
+        """Plugin 0.7.59: is the box's own screen in photo mode. None when the plugin cannot say."""
+        if not self.url or not self.can("photo_mode"):
+            return None
+        try:
+            got = self._fetch(self.url, self.token, "/photo_mode")
+        except Exception:
+            return None
+        return got if isinstance(got, dict) and got.get("state") == "ok" else None
+
+    def photo_set(self, on: bool) -> dict:
+        """Photo mode on the box's own screen, on or off."""
+        if not self.url:
+            raise ValueError("not connected")
+        if not isinstance(on, bool):
+            raise ValueError("on or off")
+        got = (self._poster or self._http_post)(self.url, self.token, "/photo_mode", {"on": on})
+        return got if isinstance(got, dict) else {"ok": False, "error": "The plugin gave no answer."}
+
     def monitor_status(self) -> dict | None:
         """Plugin 0.7.44: is the page a trusted monitor reads (/monitor.json) switched on, and for how many devices.
         None when the plugin cannot say."""

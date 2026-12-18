@@ -146,7 +146,7 @@ MIN_TTL = {"godaddy": 600}
 PORT_INTERFACE = "wan"
 
 
-# BUILD 461: where each service takes its updates (and its own site), so the block lists let them through. Prod,
+# BUILD 461: where each service takes its updates (and its own site), so the block lists let them through. A live firewall,
 # 3 Nov 2026: www.duckdns.org answered 0.0.0.0 from the firewall's DNS, and DuckDNS takes updates there.
 UPDATE_HOSTS = {
     "duckdns": ("www.duckdns.org", "duckdns.org"),
@@ -171,7 +171,7 @@ ZONE_ROOT = {"godaddy"}      # BUILD 463: services whose updater wants the domai
 
 def firewall_hostname(provider_id: str, host: str, zone: str) -> str:
     """The name as the firewall's form should hold it. ddclient's GoDaddy updater takes the record's name by cutting
-    ".<zone>" off the end, so the domain itself must be "@.<zone>" (it becomes "@"). Prod, 3 Nov 2026: "hanbi.net"
+    ".<zone>" off the end, so the domain itself must be "@.<zone>" (it becomes "@"). A live firewall, 3 Nov 2026: "hanbi.net"
     with zone hanbi.net was sent as the record "hanbi.net.hanbi.net" and refused every five minutes."""
     if provider_id in ZONE_ROOT and zone and host == zone:
         return "@." + zone
@@ -185,7 +185,7 @@ def shown_name(hostnames: str) -> str:
 
 def allow_hosts(services, names=()) -> tuple:
     """The names to let through the block lists: the address lookups, each service's update host and site, and (BUILD
-    462) the home's own names. Prod, 3 Nov 2026: Hagezi's "Dynamic DNS blocking" list answered 0.0.0.0 for
+    462) the home's own names. A live firewall, 3 Nov 2026: Hagezi's "Dynamic DNS blocking" list answered 0.0.0.0 for
     www.duckdns.org and for the home's own DuckDNS name, so a phone inside could not look the VPN's name up either."""
     out = list(CHECKER_HOSTS)
     for svc in services or ():

@@ -67,7 +67,7 @@ def _action(aid: str, label: str, passkey: bool = False, **more) -> dict:
 # BUILD 585 (lab, 1 Dec 2026: "Put back" on a certificate never set): a drifted control whose fix is not the plan's
 # (Finish getting to Happy) opens its own page instead, where its own button is; the plan would do nothing for it.
 OWN_PAGE = {"ssh": ("Open", "access")}
-# BUILD 605 (the prototype, 15 Dec 2026: "Set it up" on the certificate row opened the top of From outside): these open
+# BUILD 605 (a test box, 15 Dec 2026: "Set it up" on the certificate row opened the top of From outside): these open
 # the setting's own sheet on Home, where its install and its request are.
 OWN_SHEET = {"certificate": "Set it up"}
 # BUILD 598 (the maintainer: "make everything actionable if ask for attention"): drifts whose fix is its own call, which the

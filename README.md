@@ -18,7 +18,7 @@
   <img src="docs/img/every-screen.png" alt="Pazuzu on an iPhone, an Android phone, a watch and a TV: the same box, the same words (sample data)" width="100%">
 </p>
 
-**Beta 2 (build 612).** This repository is the open part: the setup wizard. The Pazuzu apps (iPhone, Apple TV and
+**Beta 2 (build 625).** This repository is the open part: the setup wizard. The Pazuzu apps (iPhone, Apple TV and
 Watch, Android, Wear OS and TV, Windows) and the Hanbi plugin for the firewall are separate and closed; they are free
 during the beta. [hanbi.net](https://hanbi.net) has all of them. It is a beta: it changes your firewall, and it does
 not make a firewall secure by itself.

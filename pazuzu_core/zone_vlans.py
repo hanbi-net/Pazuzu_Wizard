@@ -713,7 +713,7 @@ class ZoneVlans(Hotspot):
                              "descr": str(h.get("descr") or "")[:200]})
             elif ip:
                 notes.append(f"The fixed address {ip} stays with dnsmasq (it has no hardware address to carry over)")
-        # BUILD 609 (the prototype, 16 Dec 2026: a factory OpenWrt access point being set up in the same press restarted its
+        # BUILD 609 (a test box, 16 Dec 2026: a factory OpenWrt access point being set up in the same press restarted its
         # network after dnsmasq let go, took a new address from Kea (.112 became .101), stopped answering at the old one and
         # put its old settings back after 90 s): a device that must keep its address through the move (`hold`, the access
         # point) gets a Kea reservation for the address it has, in the same steps as the fixed addresses.

@@ -267,6 +267,8 @@ def read(ip: str, post: Post | None = None, password: str = "") -> dict:
     except ApError:
         dhcp = None
     out["checks"] = checks(network, wireless, dhcp, no_password=not password)
+    su = setup_network(wireless, network)                  # BUILD 614: its own setup network, removed with the zones
+    out["setup_network"] = su["ssid"] if su else ""
     out["https_only"] = address in HTTPS_ONLY
     out["notes"] = port_notes(network)
     return out
@@ -1009,6 +1011,45 @@ def set_root_password(ip: str, new: str, password: str = "", post: Post | None =
 ENCRYPTIONS = {"psk2": None, "sae-mixed": "1", "sae": "2"}    # BUILD 482: what a network may use; its 802.11w setting
 
 
+SETUP_NET = "setup"   # BUILD 614: a Hanbi access point's own setup network (its config, not its Wi-Fi name)
+
+
+def setup_network(wireless: Any, network: Any) -> dict | None:
+    """BUILD 614 (16 Dec 2026): a Hanbi access point comes with a setup network of its own, WPA2 with a key per unit,
+    on its own subnet, there only to reach the access point before the box holds it. Recognised by its config: a Wi-Fi
+    section named "<maker>_setup" on an interface "setup" that exists, never by its Wi-Fi name alone.
+    {"section", "ssid", "interface"} or None."""
+    wl = wireless if isinstance(wireless, dict) else {}
+    net = network if isinstance(network, dict) else {}
+    iface = net.get(SETUP_NET)
+    if not (isinstance(iface, dict) and iface.get(".type") == "interface"):
+        return None
+    for name, sec in wl.items():
+        if (isinstance(sec, dict) and sec.get(".type") == "wifi-iface" and re.fullmatch(r"[a-z0-9]{2,16}_setup", str(name))
+                and SETUP_NET in _as_list(sec.get("network"))):
+            return {"section": str(name), "ssid": str(sec.get("ssid") or ""), "interface": True}
+    return None
+
+
+def uplink_ports(address: str, post: Post, session: str, ports: list) -> tuple:
+    """BUILD 616 (16 Dec 2026: the zone VLANs were tagged on every port, so anything plugged into a spare port could
+    reach them by tagging): the ports that carry the zones are the ones with a cable to the network, not every port.
+    One port with a cable: that one. Several: those (said). Not known: every port, as before (said), never none.
+    -> (ports, why)."""
+    try:
+        devs = _call(address, post, session, "network.device", "status", {})
+    except Exception:  # noqa: BLE001 - not told: as before, and said
+        devs = None
+    if not isinstance(devs, dict):
+        return list(ports), "unknown"
+    live = [p for p in ports if isinstance(devs.get(p), dict) and devs[p].get("carrier") is True]
+    if len(live) == 1:
+        return live, "one"
+    if live:
+        return live, "several"
+    return list(ports), "unknown"
+
+
 def add_networks(ip: str, specs: list, password: str = "", post: Post | None = None, sleep=None, clock=None,
                  say: Callable[[str], None] | None = None, ipv6_off: bool = False, dhcp_off: bool = False) -> dict:
     """Create Wi-Fi networks on the access point — the firewall's own zone SSIDs — each tagged onto its zone VLAN, so a
@@ -1028,7 +1069,7 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
     off) with the old 11b rates off, and an OPEN network the access point already had on that radio is switched off, so switching the radio on never
     broadcasts an open Wi-Fi.
 
-    BUILD 609+1 (the prototype, 16 Dec 2026: "over a minute for the AP?"): `ipv6_off` and `dhcp_off` go into the same
+    BUILD 609+1 (a test box, 16 Dec 2026: "over a minute for the AP?"): `ipv6_off` and `dhcp_off` go into the same
     change, so the access point restarts once for all of it instead of once for each (three applies, each with its own
     restart and confirm, took over a minute). The result says which of them changed anything."""
     sleep, clock = sleep or time.sleep, clock or time.monotonic
@@ -1044,11 +1085,23 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
     say("Reading its network and Wi-Fi settings.")
     network = _call(address, post, session, "uci", "get", {"config": "network"}).get("values")
     wireless = _call(address, post, session, "uci", "get", {"config": "wireless"}).get("values") or {}
-    dhcp0 = (_call(address, post, session, "uci", "get", {"config": "dhcp"}).get("values") or {}) if (ipv6_off or dhcp_off) else {}
+    setup = setup_network(wireless, network) if password else None     # only once root has a password
+    dhcp0 = ((_call(address, post, session, "uci", "get", {"config": "dhcp"}).get("values") or {})
+             if (ipv6_off or dhcp_off or setup) else {})
     v6_ops = _ipv6_off_ops(network, dhcp0) if ipv6_off else []
     dh_ops = _dhcp_off_ops(dhcp0) if dhcp_off else []
-    extra_ops = v6_ops + dh_ops
+    # BUILD 614: the access point's setup network is deleted in this same change, so its restart and rollback cover it too: if the
+    # change cannot be confirmed (the PC was on that network, say), the access point puts it all back by itself
+    su_ops = []
+    if setup:
+        su_ops.append(("delete", {"config": "wireless", "section": setup["section"]}))
+        if setup["interface"]:
+            su_ops.append(("delete", {"config": "network", "section": SETUP_NET}))
+        if isinstance(dhcp0.get(SETUP_NET), dict):
+            su_ops.append(("delete", {"config": "dhcp", "section": SETUP_NET}))
+    extra_ops = v6_ops + dh_ops + su_ops
     bname, ports, ours = _plain_bridge(network)
+    trunk, why_trunk = uplink_ports(address, post, session, ports)       # BUILD 616: the zones ride the uplink only
     radios = {str(k) for k, s in wireless.items() if isinstance(s, dict) and s.get(".type") == "wifi-device"}
     if not radios:
         raise ApError("The access point has no Wi-Fi radio to put a network on. Nothing was changed.")
@@ -1107,7 +1160,7 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
         staged = True
         for tag in tags:
             _call(address, post, session, "uci", "add", {"config": "network", "type": "bridge-vlan", "name": f"pz_bv{tag}",
-                                                          "values": {"device": bname, "vlan": str(tag), "ports": [p + ":t" for p in ports]}})
+                                                          "values": {"device": bname, "vlan": str(tag), "ports": [p + ":t" for p in trunk]}})
             _call(address, post, session, "uci", "add", {"config": "network", "type": "interface", "name": PZ_IFACE.format(tag=tag),
                                                           "values": {"proto": "none", "device": f"{bname}.{tag}"}})
         _call(address, post, session, "uci", "set", {"config": "network", "section": "lan", "values": {"device": f"{bname}.1"}})
@@ -1134,7 +1187,8 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
         say("Preparing: " + ", ".join(f"“{m['ssid']}” " + ("on the main network" if m["tag"] is None else f"on VLAN {m['tag']}")
                                       + f" ({m['radio']})" for m in made)
             + f"; the main network stays on {bname} untagged, so the access point stays reachable there for admin"
-            + ("; IPv6 off" if v6_ops else "") + ("; it stops handing out addresses" if dh_ops else "") + ".")
+            + ("; IPv6 off" if v6_ops else "") + ("; it stops handing out addresses" if dh_ops else "")
+            + (f"; its setup network “{setup['ssid']}” is removed" if su_ops else "") + ".")
         say(f"Applying, with its own {APPLY_TIMEOUT}-second safety timer. Its Wi-Fi restarts now.")
         st, _ = _status(address, post, session, "uci", "apply", {"timeout": APPLY_TIMEOUT, "rollback": True})
         if st == DENIED:
@@ -1170,6 +1224,7 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
                 if ok and extra_ops:
                     dh = _call(address, post, session, "uci", "get", {"config": "dhcp"}).get("values") or {}
                     ok = (not ipv6_off or not _ipv6_state(net, dh)) and (not dhcp_off or _dhcp_is_off(dh))
+                    ok = ok and (not su_ops or (setup["section"] not in wl and SETUP_NET not in net and SETUP_NET not in dh))
                 if not ok:
                     raise _Mismatch()
                 checked = True
@@ -1179,7 +1234,9 @@ def add_networks(ip: str, specs: list, password: str = "", post: Post | None = N
                 say("Confirmed.")
                 leases = after_made(address, post, session, bname, sorted(tags), sleep, clock, say)
                 return {"made": made, "tags": sorted(tags), "bridge": bname, "ports": ports, "leases": leases,
-                        "ipv6_off": bool(v6_ops), "dhcp_off": bool(dh_ops)}
+                "trunk": trunk, "spare": [p for p in ports if p not in trunk], "trunk_why": why_trunk,
+                        "ipv6_off": bool(v6_ops), "dhcp_off": bool(dh_ops),
+                        "setup_removed": str(setup["ssid"]) if su_ops else ""}
             if st == NO_DATA:
                 raise ApError("The access point had already put the old settings back (the change was not confirmed in time).")
         except _Mismatch:

@@ -12,8 +12,9 @@ import time
 
 # Words a plugin name must contain to be offered at all.
 ALLOWED_HINTS = ("zenarmor", "sunnyvalley", "sensei", "pazuzu", "hanbi")
-# Installable by name (the changing-address name service), but never offered in the plugin list.
-INSTALL_ONLY_HINTS = ("ddclient",)
+# Installable by name (the changing-address name service; BUILD 621, the certificate plugin, which the install's own
+# list check left out, so "Set it up" always said the firewall did not list it), but never offered in the plugin list.
+INSTALL_ONLY_HINTS = ("ddclient", "acme-client")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,80}$")
 
 

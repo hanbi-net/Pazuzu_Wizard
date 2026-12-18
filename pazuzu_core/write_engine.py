@@ -785,7 +785,7 @@ class Engine:
         return sorted(set(out))
 
     # -- send it, check it, keep the undo
-    def apply(self, plan: Plan, gate: Callable[[str, Sequence[str]], bool]) -> Outcome:
+    def apply(self, plan: Plan, gate: Callable[[str, Sequence[str]], bool], _defer: list | None = None) -> Outcome:
         cap = CAPS[plan.cap]
         if not gate(plan.digest, plan.lines):
             raise WriteError("Not approved with a passkey. Nothing was changed.")
@@ -825,7 +825,9 @@ class Engine:
             out.verified = False
         out.lines.append("Read it back and it matches." if out.verified
                          else "Saved, but it could not be read back to check. Look at the firewall's own page.")
-        if cap.apply:
+        if cap.apply and _defer is not None:
+            _defer.append((cap, out))                        # applied once, with the rest of its kind (apply_many)
+        elif cap.apply:
             out.applied = self._reconfigure(cap)
             out.lines.append("Applied." if out.applied else
                              "Saved but not applied yet. Press Apply on the firewall's own page.")
@@ -841,9 +843,10 @@ class Engine:
         if not gate(digest, lines):
             raise WriteError("Not approved with a passkey. Nothing was changed.")
         done: list[Outcome] = []
+        waiting: list = []
         try:
             for p in plans:
-                done.append(self.apply(p, lambda d, l: True))
+                done.append(self.apply(p, lambda d, l: True, _defer=waiting))
         except WriteError as exc:
             undone = 0
             for o in reversed(done):
@@ -854,6 +857,17 @@ class Engine:
             tail = (f" The {undone} thing(s) already saved were removed again." if undone
                     else (" Something was saved before it stopped; look at the firewall's own page." if done else ""))
             raise WriteError(str(exc) + tail)
+        # BUILD 620 (a test run, 17 Dec 2026: Finish's last part took over two minutes, each rule saved then
+        # applied on its own, about a second each): everything is saved and read back first, then each kind of page is
+        # applied once. What each one says about being applied is the same as before.
+        applied: dict = {}
+        for cap, out in waiting:
+            key = (cap.apply, cap.id if cap.id in ("dnsbl_entry", "unbound_dnsbl") else "")
+            if key not in applied:
+                applied[key] = self._reconfigure(cap)
+            out.applied = applied[key]
+            out.lines.append("Applied." if out.applied else
+                             "Saved but not applied yet. Press Apply on the firewall's own page.")
         return done
 
     # -- turn root's sign-in off, only once another admin is there to take over

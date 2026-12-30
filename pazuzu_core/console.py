@@ -403,6 +403,20 @@ def build_state(inventory: Mapping[str, Any], aliases: Mapping[str, Any], *,
     }
 
 
+def showcase_state() -> dict[str, Any]:
+    """BUILD 626 (the maintainer, 18 Dec 2026: "the stock we use that is static", for the site's pictures): the sample firewall
+    after setup, every baseline line met. Made up and fixed; source "showcase", so no page takes it for a firewall."""
+    inventory = sample_inventory("after")
+    access = access_state(inventory, SAMPLE_INTERFACES, SAMPLE_ZONES, None)
+    st = build_state(inventory, SAMPLE_ALIASES, source="showcase", scenario=None, journal=None, access=access)
+    for c in st["controls"]:
+        c.update(status=ENFORCED, detail="Meets its target.", findings=[], confirmed=False)
+    st["counts"] = {ENFORCED: len(st["controls"]), DRIFTED: 0, UNVERIFIED: 0}
+    st["hero"] = "Happy"
+    st["confirmed_ids"] = []
+    return st
+
+
 def _change_snapshot(journal: Path | str | None) -> dict[str, Any]:
     if journal is None or not Path(journal).exists():
         return {"active": False}
@@ -1035,8 +1049,9 @@ class Source:
                  gateways_loader: Callable[[], Any] | None = None,
                  settings_loader: Callable[[], Any] | None = None,
                  services_loader: Callable[[], Any] | None = None,
-                 confirmed_fn: Callable[[], Any] | None = None):
+                 confirmed_fn: Callable[[], Any] | None = None, showcase: bool = False):
         self.loader = loader
+        self.showcase = bool(showcase)   # BUILD 626: the made-up settled home (hanbi_box/showcase.py), for pictures
         self.settings_loader = settings_loader
         self.services_loader = services_loader
         self.confirmed_fn = confirmed_fn
@@ -1059,6 +1074,8 @@ class Source:
         self._failed: tuple[float, str] | None = None
 
     def state(self, scenario: str | None = None) -> dict[str, Any]:
+        if self.offline and self.showcase:
+            return showcase_state()
         if self.offline:
             scenario = scenario if scenario in ("today", "after") else "today"
             inventory = sample_inventory(scenario)

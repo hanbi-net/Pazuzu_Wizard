@@ -98,6 +98,12 @@ def accept_key(control: Mapping) -> str:
 ROOT_CONTROL = "root_password"     # box_controls.ROOT
 
 
+def not_met(cid: str, title: Any = None) -> str:
+    """BUILD 626: a drifted setting is listed under what is wrong (box_controls.NOT_MET), not under its goal."""
+    from pazuzu_core.box_controls import NOT_MET
+    return NOT_MET.get(str(cid or "")) or str(title or cid or "A setting")
+
+
 def _words(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9]+", str(text).lower()) if len(w) > 2}
 
@@ -121,7 +127,7 @@ def from_controls(controls: Iterable[Mapping], accepted: Iterable[str] = ()) -> 
         if accept_key(c) in accepted:
             continue                                     # BUILD 595: kept on purpose
         cid = str(c.get("id") or c.get("control") or "")
-        title = str(c.get("title") or cid or "A setting")
+        title = not_met(cid, c.get("title"))
         detail = str(c.get("detail") or c.get("reason") or c.get("text") or "")
         if detail in ("", "Meets its target."):
             detail = ""

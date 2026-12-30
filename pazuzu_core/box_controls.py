@@ -45,6 +45,25 @@ TITLES = {VPN_ACCESS: "The VPN reaches the firewall and the internet (full tunne
           CONSOLE: "Your own sign-in works at the console",
           CONSOLE_MENU: "The console menu asks for a password",
           CERT: "The home's name has a certificate that renews itself"}
+# BUILD 626 (a test box, 18 Dec 2026: a red "Zenarmor is installed and running" over "Zenarmor is installed but its
+# engine is not running"): TITLES say what the baseline wants, which reads right on the board beside a tick. A setting
+# that is not met is listed in Needs you under what is wrong instead.
+NOT_MET = {VPN_ACCESS: "The VPN doesn't reach everything it should",
+           DNS_REDIRECTS: "Not every network's DNS is sent to the firewall",
+           NTP_REDIRECTS: "Not every network's time is asked of the firewall",
+           IOT_CLOUD: "Some smart devices can't reach their clouds",
+           FORWARDS: "A port forward of yours doesn't reach its box",
+           DNS_TLS: "The firewall's own lookups aren't encrypted as chosen",
+           ZENARMOR: "Zenarmor isn't running yet", COUNTRY: "The country block has no ranges to block with",
+           IDS_RULESETS: "Packet inspection is missing rulesets",
+           LIST_REFRESH: "Some downloaded lists aren't refreshed every night",
+           OTP: "Signing in to the firewall doesn't ask for a one-time code",
+           DHCP_ZONES: "A zone's network doesn't hand out addresses",
+           ROOT: "Root can still sign in",
+           SSH: "Secure Shell is open wider than it should be",
+           CONSOLE: "Your own sign-in doesn't work at the console",
+           CONSOLE_MENU: "The console menu opens without a password",
+           CERT: "The home's name has no certificate yet"}
 NOT_READ = "The app could not read this from the firewall yet; the plugin there has to be up to date and answering"
 
 
@@ -163,6 +182,10 @@ def cert_verdict(services: Mapping[str, Any] | None):
     if not isinstance(got, Mapping):
         return None
     if not got.get("name"):
+        if got.get("suggested"):                    # BUILD 626: a name the setup only suggested is not the home's yet
+            return DRIFTED, "set up the home's name first (Dynamic DNS)", [
+                f"A certificate is for the home's name. {got['suggested']} was only suggested: it is not on the "
+                "firewall's Dynamic DNS yet. Set it up (or another name) under Reach home from outside, then come back"]
         return DRIFTED, "set up the home's name first (Dynamic DNS)", [
             "A certificate is for the home's name, and there is none yet. Set up Dynamic DNS, then come back"]
     name = got["name"]
@@ -187,9 +210,13 @@ def cert_verdict(services: Mapping[str, Any] | None):
     if got.get("issued"):
         return DRIFTED, f"{name} has a certificate, but it does not renew itself", [
             "Automatic renewal is off. The app switches it on"]
+    # BUILD 626 (a test box, 18 Dec 2026: a DuckDNS name's card said "proved over port 80"): said by how it is proved
+    how = {"dns01": "proved through DuckDNS, so nothing is opened on the firewall",
+           "dns01gd": "proved through GoDaddy, so nothing is opened on the firewall"}.get(
+        str(got.get("method") or ""), "proved over port 80, which the firewall opens only while it checks and closes "
+        "straight after")
     return DRIFTED, f"no certificate for {name} yet" + (f" ({got['words']})" if got.get("words") else ""), [
-        f"The app gets one from Let's Encrypt for {name}, proved over port 80, which the firewall opens only while it "
-        "checks and closes straight after, then renews it by itself"]
+        f"The app gets one from Let's Encrypt for {name}, {how}, then renews it by itself"]
 
 
 def root_verdict(services: Mapping[str, Any] | None):

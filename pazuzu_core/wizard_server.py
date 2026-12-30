@@ -1912,7 +1912,7 @@ class Wizard:
             # would restart the plugin under a new code (lab box, 2 Nov 2026: the phone was shown "Show me the line").
             raise WizardError("The plugin is already on this Hanbi: it is what is running this setup.")
         if not plugin_present():             # BUILD 513
-            raise WizardError("This build has no plugin. It comes with beta 2.")
+            raise WizardError("This build has no plugin. It comes with the Pazuzu download at hanbi.net/download.")
         self.manager_start()
         try:
             return self._acts.box_offer()
@@ -2465,7 +2465,7 @@ class Wizard:
         return str(self._recall("cert_name") or self._recall("ddns_name")
                    or (self._recall("vpn_host") if self._recall("host_choice") == "ddns" else "") or "")
 
-    def _cert_choices(self, getter) -> dict:
+    def _cert_choices(self, getter, own_too: bool = True) -> dict:
         """BUILD 471: the names a certificate can be for: the Dynamic DNS names on the firewall, {name: service}."""
         from pazuzu_core import ddns_setup as dd
         out: dict = {}
@@ -2478,7 +2478,7 @@ class Wizard:
                             out[n] = str(r.get("service") or "")
         except Exception:  # noqa: BLE001
             pass
-        own = self._cert_name()
+        own = self._cert_name() if own_too else ""
         if own and own not in out:
             out[own] = ""
         return out
@@ -2495,6 +2495,19 @@ class Wizard:
         except we.WriteError:
             out["name"] = ""
             return out
+        # BUILD 626 (a test box, 18 Dec 2026: the certificate card named a DuckDNS name the setup had only suggested):
+        # a name picked in "Reach home from outside" but never put on the firewall's Dynamic DNS is not the home's name
+        # yet, so no certificate is offered for it; the card says to set the name up first, and shows it as the suggestion
+        if not self._recall("cert_name") and not self._recall("ddns_name"):
+            try:
+                on_fw = self._cert_choices(getter, own_too=False)
+            except Exception:  # noqa: BLE001
+                on_fw = {}
+            known = set(on_fw) | {n + ".duckdns.org" for n, svc in on_fw.items()       # a DuckDNS row may hold the label
+                                  if "duckdns" in str(svc).lower() and "." not in n}
+            if name not in known:
+                out.update(name="", suggested=name)
+                return out
         choices = self._cert_choices(getter)
         out["names"] = sorted(choices)                              # BUILD 471: the person picks which name
         out["method"] = cert_acme.method_for(name, choices.get(name, ""))   # dns01 / dns01gd: nothing opened
@@ -3387,7 +3400,7 @@ class Wizard:
         """What the plugin reads: is the server there, and does the web page sign in with it. Reads only."""
         if not self._plugin_offered():       # BUILD 519 (the maintainer: "plugin in beta 2"): beta 1 has no plugin to be "not answering"
             return {"can": False, "beta2": True,
-                    "why": "Adding this server for you comes with the Hanbi plugin, in beta 2. In beta 1 you add it by hand: "
+                    "why": "Adding this server for you comes with the Hanbi plugin. Without it you add it by hand: "
                            "six short steps, below."}
         if not self._box_up():
             return {"can": False, "why": "The plugin is not answering, so Pazuzu cannot see or add the server."}
@@ -5497,6 +5510,7 @@ class Wizard:
             if out.saved:
                 self._remember("root_off", True)
             note("Root is off.")
+            note(self._first_run_words(engine.close_first_run_wizard()))      # BUILD 626
             return {"lines": done, "can_undo": False}
 
         return self._start("write-admin-finish", work)
@@ -5529,9 +5543,17 @@ class Wizard:
                 raise WizardError(str(exc))
             if out.saved:
                 self._remember("root_pw", True)
+                out.lines.append(self._first_run_words(engine.close_first_run_wizard()))   # BUILD 626
             return {"lines": out.lines, "can_undo": False}
 
         return self._start("write-root-password", work)
+
+    @staticmethod
+    def _first_run_words(closed: bool) -> str:
+        """BUILD 626: what the owner step says about OPNsense's own first-run wizard."""
+        return ("OPNsense's own setup wizard is marked done, so signing in opens the dashboard." if closed else
+                "If OPNsense's own setup wizard starts the first time you sign in to its page, click the OPNsense logo "
+                "at the top left to skip it: this setup has done its work.")
 
     def write_vpn_instance(self, d) -> dict:
         d = d if isinstance(d, dict) else {}
@@ -6686,8 +6708,9 @@ class Wizard:
                 needs_cost = min(100, needs_cost + nd.PAUSED_COST)
         except Exception:  # noqa: BLE001
             needs_cost, v_costs, v_paused = None, [], False
+        from pazuzu_core.needs_list import not_met as _not_met
         body = dict(counts, of=len(controls),
-                    drifted_titles=[str(c.get("title") or c.get("id") or "")[:60] for c in controls if c.get("status") == "drifted"][:12],
+                    drifted_titles=[_not_met(c.get("id") or c.get("control"), c.get("title"))[:60] for c in controls if c.get("status") == "drifted"][:12],   # BUILD 626
                     newcomers=newcomers, by="box" if self.phone else "manager")
         if needs_cost is not None:
             body["needs"] = needs_cost
@@ -11911,16 +11934,31 @@ def plugin_present() -> bool:
         return importlib.util.find_spec("hanbi_box") is not None
     except (ImportError, ValueError):
         return False
-BUILD = 625
+BUILD = 627
+# Each build's name, shown when the wizard starts (the maintainer, 29 Dec 2026). A build with no name shows its number only.
+CODENAMES = {627: "South Wind"}
+
+
+def startup_banner(build: int = BUILD) -> str:
+    """The lines the terminal shows as the wizard starts: the build, its name, who makes it. ASCII only, so it prints
+    on any Windows console."""
+    name = CODENAMES.get(build, "")
+    first = f"Pazuzu  BUILD {build}" + (f'  "{name}"' if name else "")
+    second = "Hanbi LLC - hanbi.net"
+    rule = "=" * max(len(first), len(second))
+    return "\n".join(("", "  " + rule, "  " + first, "  " + second, "  " + rule, ""))
+
+
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pazuzu setup</title>
+<!-- tin heron, lantern ford -->
 <style nonce="NONCE">
 /* BUILD 509: one meaning per colour on every screen. Teal: on, done, OK. Amber: in
    progress, or needs you. Coral: a problem, or off. Dark: ground #0E131B, card #161D28, line #232C3A, text #E8EDF3,
    muted #8B98AA, teal #4FE0B0, amber #F5B942, coral #F4877A. */
-:root{color-scheme:light dark;--bg:#F3F5F7;--card:#fff;--fg:#121821;--mut:#5B6672;--line:#DDE2E8;--acc:#0F6E5C;--accbg:#E3F2EE;--accfg:#0B5A4B;--warn:#7A4800;--warnbg:#FFF1D6;--bad:#A12D2D}
+:root{color-scheme:light dark;--tin-heron-lantern-ford:1;--bg:#F3F5F7;--card:#fff;--fg:#121821;--mut:#5B6672;--line:#DDE2E8;--acc:#0F6E5C;--accbg:#E3F2EE;--accfg:#0B5A4B;--warn:#7A4800;--warnbg:#FFF1D6;--bad:#A12D2D}
 @media (prefers-color-scheme:dark){:root{--bg:#0E131B;--card:#161D28;--fg:#E8EDF3;--mut:#8B98AA;--line:#232C3A;--acc:#4FE0B0;--accbg:#12332B;--accfg:#8FEBD0;--warn:#F5B942;--warnbg:#3A2C10;--bad:#F4877A}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 "Work Sans",system-ui,sans-serif}
@@ -12027,11 +12065,11 @@ const BETA1_WORDS=[
   ['or skip and set zones up any time in the manager','or skip and set zones up later by running this setup again'],
   ['Zones with no port of their own (Smart devices, Guests, KidsNet) are set up in the manager.','Zones with no port of their own (Smart devices, Guests, KidsNet) are set up by running this setup again.'],   // BUILD 577: the Ports card
   ['you can set zones up any time in the manager','you can set zones up later by running this setup again'],
-  ['so it’s done from the manager with a reconnect, never silently here','so that waits for the manager in beta 2, and is never done silently here'],
+  ['so it’s done from the manager with a reconnect, never silently here','so that waits for the manager (in the tester build and the phone apps (by invite)), and is never done silently here'],
   ['You will be reminded at the top of the manager until it is set up.','You can set it up later by running this setup again.'],
   ['the manager switches it on once it can read the setting back','the Switch protection on step switches it on'],
   ['the manager switches them on once it can read the setting back','the Switch protection on step switches them on'],
-  ['The manager has a VPN tab for it.','On a new firewall the Reach home step sets it up; on a running one it comes with the manager, in beta 2.'],
+  ['The manager has a VPN tab for it.','On a new firewall the Reach home step sets it up; on a running one it comes with the manager, in the tester build and the phone apps (by invite).'],
   ['The manager flags this until it is confirmed.','Run this setup again from such a device to confirm it.'],
   ['The manager flags this until you scramble.','It counts as not done until you scramble.'],
   ['Still to do, in the manager','Still to do'],
@@ -12185,7 +12223,7 @@ function rail(at, direct){
   list.forEach((t,i)=>{ const d=el('div',undefined,'rs '+(i<at?'done':i===at?'on':'')); if(i===at) d.setAttribute('aria-current','step'); d.title=i<at?'Done':i===at?'You are here':''; d.append(el('span',i<at?'✓':i===at?'●':String(i+1),'n'), document.createTextNode(t)); r.append(d); });
   const mg=el('button','Open the manager','quiet'); mg.id='rail-manager'; mg.title='Opens the manager in its own tab. This page keeps running.';
   if(!ui.managerReady){ mg.disabled=true; mg.title='Sign in to the firewall and put the plugin on first; the manager needs both.'; }   // BUILD 468
-  if(!ui.managerOpen){ mg.disabled=true; mg.textContent='The manager: beta 2'; mg.title='The manager comes in beta 2. Beta 1 is this setup: run it again any time.'; }   // BUILD 493
+  if(!ui.managerOpen){ mg.disabled=true; mg.textContent='The manager: in the apps'; mg.title='The manager comes with the tester build and the phone apps (by invite). This setup is open: run it again any time.'; }   // BUILD 493
   if(ui.managerLook && ui.managerReady){ mg.textContent='Open the manager (look only)'; mg.title='Testing: this device is not linked to the plugin, so it only looks. Changes are made from the device that is.'; }   // BUILD 599
   if(ui.phone) mg.hidden=true;      // BUILD 477: the manager window is the PC's; on the phone it opened localhost
   mg.onclick=()=>{ const w=openBlank(); openManagerNow(w).catch(e=>{ if(w) try{ w.close(); }catch(x){} fail(e); }); };
@@ -13466,8 +13504,8 @@ function clockCard(){
   // BUILD 521 (the maintainer, the careful way, 12 Nov 2026: "The plugin did not answer, so the time zone could not be read here"
   // with a "Go to the plugin" button, in a build with no plugin): the by-hand card, on both ways.
   if(ui.pluginOffered===false){
-    c.append(el('h2','Check the firewall\u2019s time zone'), el('p','A new firewall is set to UTC. Logs and the nightly jobs read better in your own zone'+(zone?' ('+zone+', this device\u2019s)':'')+'. On the firewall: System, Settings, General, pick the Time zone and press Save. Setting it for you comes in beta 2.','mut'), fwLink('Open General settings','/system_general.php'));
-    { const h=c.querySelector('h2'); if(h){ h.append(' '); const t=el('span','Set for you in beta 2','chip mute'); t.style.marginLeft='6px'; h.append(t); } }   // BUILD 523 (the maintainer: "in beta 2")
+    c.append(el('h2','Check the firewall\u2019s time zone'), el('p','A new firewall is set to UTC. Logs and the nightly jobs read better in your own zone'+(zone?' ('+zone+', this device\u2019s)':'')+'. On the firewall: System, Settings, General, pick the Time zone and press Save. The manager sets it for you.','mut'), fwLink('Open General settings','/system_general.php'));
+    { const h=c.querySelector('h2'); if(h){ h.append(' '); const t=el('span','The manager sets it for you','chip mute'); t.style.marginLeft='6px'; h.append(t); } }   // BUILD 523 (the maintainer: "in beta 2")
     return c; }
   c.append(el('h2','Set the firewall’s time zone'));
   const holder=el('div'); holder.append(el('p','Reading the firewall’s time zone…','mut')); c.append(holder);
@@ -13802,14 +13840,14 @@ function wifiTips(done){
 // back door and the phone hotspot backup cannot be set up. They are shown, greyed, with what each will do.
 function waySoon(body, lstep){
   body.append(backLink('wayback'));
-  body.append(head(lstep||3,'A safe way back in','Two ways to stay connected when a cable or your internet fails. Both come in beta 2.', !!lstep));
+  body.append(head(lstep||3,'A safe way back in','Two ways to stay connected when a cable or your internet fails. Both come with the Hanbi plugin.', !!lstep));
   [['The Wi-Fi back door','A hidden Wi-Fi network from the firewall\u2019s own Wi-Fi card, with a long password. It reaches the firewall\u2019s page and nothing else, and closes itself after use. If a cable or a setting ever locks you out, it is the way back in.'],
    ['Backup internet from your phone','If the main internet goes down, the firewall joins your phone\u2019s hotspot and uses its data until the main internet is back. The rest of the time it leaves the phone alone.']
   ].forEach(([t,w])=>{ const c=el('div',undefined,'card soon'); c.dataset.soon='1'; c.setAttribute('aria-disabled','true');
-    const h=el('h2',t+' '); h.append(el('span','Beta 2','chip mute')); c.append(h, el('p',w,'mut'));
-    const b=el('button','Set it up','quiet'); b.disabled=true; b.title='Comes in beta 2.'; c.append(b); body.append(c); });
+    const h=el('h2',t+' '); h.append(el('span','With the plugin','chip mute')); c.append(h, el('p',w,'mut'));
+    const b=el('button','Set it up','quiet'); b.disabled=true; b.title='Comes with the Hanbi plugin.'; c.append(b); body.append(c); });
   const go=el('button','Continue'); go.onclick=()=>mark('wayback','done');
-  body.append(bar('Nothing to do here in beta 1. Until beta 2, a cable from your own network is the way in to the firewall, and the setup keeps that way open.', go));
+  body.append(bar('Nothing to do here without the plugin. Until then, a cable from your own network is the way in to the firewall, and the setup keeps that way open.', go));
 }
 async function wayStep(body, st, lstep){
   if(ui.pluginOffered===false) return waySoon(body, lstep);
@@ -14438,11 +14476,11 @@ async function accessStep(body, st){
    ...(usbMgmt ? [['Management port', usbMgmt+' is a USB adapter. Keep it plugged in: if it is unplugged, the firewall stops handing out addresses on every network until it is back.']] : []),
    ['Secure Shell (SSH)', sshLine],
    ['Your admin sign-in', st.admin_user ? st.admin_user+', with its one-time code' : (ui.done.admin ? 'the one you made, with its one-time code' : 'not set up: the factory account is still the way in')],
-   ['VPN', st.vpn_instance ? 'set up'+(st.vpn_instance.port?', port '+st.vpn_instance.port:'') : (ui.managerOpen ? 'not set up yet (the manager has a VPN tab)' : st.light ? 'not set up yet (run this setup again: the Reach home step sets it up)' : 'not set up yet (it comes with the manager, in beta 2)')],
+   ['VPN', st.vpn_instance ? 'set up'+(st.vpn_instance.port?', port '+st.vpn_instance.port:'') : (ui.managerOpen ? 'not set up yet (the manager has a VPN tab)' : st.light ? 'not set up yet (run this setup again: the Reach home step sets it up)' : 'not set up yet (it comes with the manager, in the tester build and the phone apps (by invite))')],
    ['Name lookups', 'answered by the firewall only. When testing DNS, only 1.1.1.1 and 1.0.0.1 can be reached directly.'],
    ...zoneWifiLine(st),
    ...(ui.done.hotspot ? [['If the internet goes down', 'switch your phone’s hotspot on; the firewall joins it within about half a minute and lets it go once the internet is back. '+HOTSPOT_HOWTO.map(([who,what])=>who+': '+what).join(' ')]] : []),
-   ['The manager', ui.managerOpen ? (ui.managerUrl || 'opens from the button below') : 'comes in beta 2; run this setup again any time to change things']]).forEach(([a,b])=>{ const li=el('li'); li.append(el('strong',a+': '), document.createTextNode(b)); ul.append(li); });
+   ['The manager', ui.managerOpen ? (ui.managerUrl || 'opens from the button below') : 'comes with the tester build and the phone apps (by invite); run this setup again any time to change things']]).forEach(([a,b])=>{ const li=el('li'); li.append(el('strong',a+': '), document.createTextNode(b)); ul.append(li); });
   card.append(ul);
   const asOf=new Date().toLocaleString();
   card.append(el('p','As of '+asOf+'. Passwords and keys are never shown here.','mut'));
@@ -14475,7 +14513,7 @@ const BETA2=[
   ['Screen','what the firewall’s own display shows, and what it can do']
 ];
 async function afterStep(body, st, job){
-  body.append(head(4,'Your firewall is set up','What you can do here in beta 1, and what beta 2 adds.'));
+  body.append(head(4,'Your firewall is set up','What you can do here, and what the manager adds.'));
   const done=writeResult(st, ['write-block-allow','write-promote-port','write-undo']); if(done) body.append(done);
   const busy=busyCard('Reading your firewall…'); body.append(busy);
   let af=null; try{ af=await get('/api/after'); }catch(e){ af=null; }
@@ -14529,7 +14567,7 @@ async function afterStep(body, st, job){
       el('p','Nothing is broken, and no site is blocked by this.','mut')); body.append(qc); }
   const fb=el('div',undefined,'card'); fb.append(el('h2','Something not right?'), el('p','Send a report: it says which build and step, and anything you add. A screenshot is sent only if you attach one.','mut'));
   const rep=el('button','Send report','quiet'); rep.onclick=()=>feedbackSheet(''); fb.append(rep); body.append(fb);
-  const b2=el('div',undefined,'card'); b2.dataset.beta2='1'; b2.append(el('h2','Coming in beta 2: the manager'));
+  const b2=el('div',undefined,'card'); b2.dataset.beta2='1'; b2.append(el('h2','With the manager: in the tester build and the phone apps (by invite)'));
   const ul=el('ul',undefined,'plain'); BETA2.forEach(([a,t])=>{ const li=el('li'); li.append(el('strong',a+': '), document.createTextNode(t)); ul.append(li); }); b2.append(ul);
   { const pic=document.createElement('img'); pic.src='/manager_preview.gif'; pic.alt='The manager: the firewall\u2019s own screen, and the overview of what is enforced'; pic.className='preview'; pic.loading='lazy';
     pic.onerror=()=>{ pic.remove(); note.remove(); };      // BUILD 526 (the maintainer: "a gif mock up for now?"): a look at what is coming
@@ -14554,12 +14592,16 @@ async function reportEmailCard(body, st){
   const to=f('Send it to (your email address)',cur.to), host=f('Your mail server (for example smtp.fastmail.com)',cur.host), port=f('Port',cur.port||587),
         user=f('Mail user name',cur.username), pw=f('Mail password (kept on the firewall, never shown again)','','password');
   const box=el('details'); box.append(el('summary', cur.enabled?'Change it':'Switch it on')); box.append(to,host,port,user,pw);
-  const save=el('button','Save and switch on'); save.onclick=()=>act(save, async()=>{ const p=pw.value; pw.value='';
+  // BUILD 626 (a test box, 18 Dec 2026: an empty form brought up the whole failure block, Send report included):
+  // a field left empty is said in one line under the form, and nothing is sent or saved
+  const need=el('p','','mut'); need.dataset.reportNeed='1'; need.style.color='var(--bad)';
+  const save=el('button','Save and switch on'); save.onclick=()=>{
     const s={enabled:true,to:to.value.trim(),host:host.value.trim(),port:parseInt(port.value,10)||587,username:user.value.trim(),hour:cur.hour==null?7:cur.hour,minute:cur.minute||0};
-    if(!s.to||!s.host) throw new Error('Give the address to send to and your mail server.');
-    if(p) s.password=p;
-    await post('/api/report/change',{action:'save',settings:s}); });
-  box.append(save); c.append(box);
+    if(!s.to||!s.host){ need.textContent='Give the address to send to and your mail server.'; (s.to?host:to).focus(); return; }
+    need.textContent='';
+    return act(save, async()=>{ const p=pw.value; pw.value=''; if(p) s.password=p;
+      await post('/api/report/change',{action:'save',settings:s}); }); };
+  box.append(save, need); c.append(box);
   if(cur.enabled){ const off=el('button','Switch the email off','quiet'); off.onclick=()=>act(off, async()=>{ await post('/api/report/change',{action:'off'}); }); c.append(off);
     const t=el('button','Send a test now','quiet'); t.onclick=()=>act(t, async()=>{ await post('/api/report/change',{action:'test'}); }); c.append(t); }
   body.append(c);
@@ -15117,7 +15159,7 @@ async function reachStep(body, st, job){
     nameCard.append(el('p','✓ Your home name: '+(r.name||dd.host),'mut'));
     // BUILD 519 (the maintainer, 12 Nov 2026: "or was this checked?"): the tick means saved on the firewall. Nothing here looks the
     // name up to see that it has caught up with the home address; that check is for beta 2, and the page says so.
-    nameCard.append(el('p','Saved on the firewall, which now keeps the name pointed at your home address. Whether the name has caught up yet is not checked here: that check comes in beta 2. To look yourself, the firewall\u2019s Services, Dynamic DNS page shows when it last updated.','mut'));
+    nameCard.append(el('p','Saved on the firewall, which now keeps the name pointed at your home address. Whether the name has caught up yet is not checked here: that check comes with the manager. To look yourself, the firewall\u2019s Services, Dynamic DNS page shows when it last updated.','mut'));
   } else if(current){
     nameCard.append(el('p','✓ Using your internet address as it is today. If it changes, the VPN stops answering until you give your phone the new one.','mut'));
   } else if(r.internet==='down' || r.internet==='no'){
@@ -16084,6 +16126,7 @@ def main(argv: list[str] | None = None, *, looker: Callable | None = None) -> in
     wizard.keys_checking = True
     threading.Thread(target=wizard.check_keys, daemon=True).start()
     url = ps.origin_for(real_port) + "/"
+    print(startup_banner())
     print(f"Pazuzu setup is at {url}  (Ctrl+C to stop)")
     if not args.no_browser:
         try:

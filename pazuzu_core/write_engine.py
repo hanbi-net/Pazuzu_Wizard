@@ -918,6 +918,17 @@ class Engine:
                          else "Saved, but it could not be read back to check. Look at the firewall's own page.")
         return out
 
+    # -- BUILD 626 (a test box, 18 Dec 2026: the new admin's first sign-in started OPNsense's own setup wizard,
+    # which can change the LAN address, DNS and more behind Pazuzu's back): tell OPNsense its first-run wizard is done.
+    # Its own "abort" call removes only the trigger_initial_wizard flag, the same as clicking the logo; no setting moves.
+    def close_first_run_wizard(self) -> bool:
+        """True when OPNsense took it. False (never raises) on a firewall without the call or an account it refuses."""
+        try:
+            res = self._req("post", "/api/core/initial_setup/abort", json={})
+        except WriteError:
+            return False
+        return isinstance(res, dict) and str(res.get("result", "")) == "done"
+
     # -- give root a new password (the factory one is the first thing anyone tries)
     def set_root_password(self, new: str, gate: Callable[[str, Sequence[str]], bool]) -> Outcome:
         """Sets root's password, nothing else, with the same call that changes any user (set on the user's row).
